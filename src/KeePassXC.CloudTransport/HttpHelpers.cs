@@ -9,6 +9,8 @@ internal static class HttpHelpers
     {
         // Injected handler is for tests. Production must never follow redirects with credentials.
         HttpMessageHandler handler = services.HttpHandler ?? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false };
+        if (services.Metrics is { } metrics)
+            return new HttpClient(new CountingHttpHandler(handler, services.HttpHandler is null, metrics)) { Timeout = options.Timeout };
         return new HttpClient(handler, disposeHandler: services.HttpHandler is null) { Timeout = options.Timeout };
     }
     internal static void Ensure(HttpResponseMessage response, string operation)

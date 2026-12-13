@@ -19,6 +19,7 @@ public sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication
     private readonly GoogleOAuthSession _oauth;
     private readonly Action<CloudTransportEvent>? _events;
     private readonly IProgress<CloudTransferProgress>? _progress;
+    private readonly CloudReadCache? _readCache;
     private readonly ConcurrentDictionary<string, (string Id, DateTimeOffset Checked)> _folders = new(StringComparer.Ordinal);
     public CloudProvider Provider => CloudProvider.GoogleDrive;
     public CloudCapabilities Capabilities { get; } = new(false, false, false);
@@ -29,6 +30,7 @@ public sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication
         _prefix = CloudPath.Normalize(options.RemotePrefix, true);
         _events = services.Events;
         _progress = services.TransferProgress;
+        _readCache = services.ReadCache;
         _cacheSeconds = Math.Clamp(options.GoogleFolderCacheSeconds, 0, 60);
         _http = HttpHelpers.NewClient(options, services);
         _oauth = new GoogleOAuthSession(options, services, _http);
@@ -61,7 +63,11 @@ public sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication
         long? size = item.TryGetProperty("size", out var value) && long.TryParse(value.GetString(), out var bytes) ? bytes : null;
         return new Entry(id, name, mime, time, size);
     }
-    private async Task<IReadOnlyList<Entry>> ChildrenAsync(string parentId, CancellationToken ct)
+    private Task<IReadOnlyList<Entry>> ChildrenAsync(string parentId, CancellationToken ct)
+        => _readCache is null ? ReadChildrenAsync(parentId, ct) :
+            _readCache.GetAsync("google-children", parentId, () => ReadChildrenAsync(parentId, ct), ct);
+
+    private async Task<IReadOnlyList<Entry>> ReadChildrenAsync(string parentId, CancellationToken ct)
     {
         var result = new List<Entry>();
         string? token = null;

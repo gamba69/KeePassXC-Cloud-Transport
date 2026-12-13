@@ -74,6 +74,10 @@ public sealed record CloudTransportServices
     /// <summary>Per-transfer byte progress (payload only). Called for HTTP transfers and
     /// Proton CLI completion. Optional; existing consumers are unchanged.</summary>
     public IProgress<CloudTransferProgress>? TransferProgress { get; init; }
+    /// <summary>Optional aggregate counters; never contain file paths or credentials.</summary>
+    public CloudTransportMetrics? Metrics { get; init; }
+    // Only OpenReadScope supplies this cache; it is never used for mutable transports.
+    internal CloudReadCache? ReadCache { get; init; }
     /// <summary>For deterministic tests; production should leave null.</summary>
     public HttpMessageHandler? HttpHandler { get; init; }
 }

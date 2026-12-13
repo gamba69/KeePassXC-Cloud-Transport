@@ -17,6 +17,7 @@ public sealed class WebDavTransport : ICloudTransport, IConditionalCloudTranspor
     private readonly HttpClient _http;
     private readonly Action<CloudTransportEvent>? _events;
     private readonly IProgress<CloudTransferProgress>? _progress;
+    private readonly bool _strictInventory;
 
     public CloudProvider Provider => CloudProvider.WebDav;
     public CloudCapabilities Capabilities { get; } = new(true, true, true);
@@ -29,6 +30,7 @@ public sealed class WebDavTransport : ICloudTransport, IConditionalCloudTranspor
         _base = new Uri(uri.AbsoluteUri.TrimEnd('/') + "/");
         _events = services.Events;
         _progress = services.TransferProgress;
+        _strictInventory = services.ReadCache is not null;
         _prefix = CloudPath.Normalize(options.RemotePrefix, true);
         var (user, password) = services.Secrets.Read(options.CredentialTarget ?? throw new CloudTransportException(
             "CREDENTIALS_MISSING", CloudFailureKind.Configuration, "WebDAV credential target not configured"));
@@ -188,12 +190,16 @@ public sealed class WebDavTransport : ICloudTransport, IConditionalCloudTranspor
             if (!Uri.TryCreate(parent, href, out var itemUri) || itemUri.Scheme != parent.Scheme ||
                 itemUri.Authority != parent.Authority) throw new CloudSafetyException("WebDAV response contains foreign origin");
             var abs = Uri.UnescapeDataString(itemUri.AbsolutePath).TrimEnd('/');
-            if (abs == canonicalParent) continue;
+            if (abs == canonicalParent)
+            {
+                if (_strictInventory) _ = SuccessfulProperties(node);
+                continue;
+            }
             if (!abs.StartsWith(prefix, StringComparison.Ordinal) || abs[prefix.Length..].Contains('/'))
                 throw new CloudSafetyException("WebDAV listing escaped the selected directory");
             var name = abs[prefix.Length..];
             _ = CloudPath.Normalize(name);
-            var prop = node.Descendants(Dav + "prop").FirstOrDefault();
+            var prop = _strictInventory ? SuccessfulProperties(node) : node.Descendants(Dav + "prop").FirstOrDefault();
             if (prop is null || prop.Element(Dav + "resourcetype")?.Element(Dav + "collection") is not null) continue;
             DateTimeOffset.TryParse(prop.Element(Dav + "getlastmodified")?.Value, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal, out var modified);
@@ -203,6 +209,35 @@ public sealed class WebDavTransport : ICloudTransport, IConditionalCloudTranspor
             var relative = CloudPath.Normalize(directory, true);
             result.Add(new CloudObjectInfo(relative.Length == 0 ? name : relative + "/" + name, modified, size, etag));
         }
+        return result;
+    }
+    private static int StatusCode(XElement? value)
+    {
+        var parts = value?.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts is { Length: >= 2 } && parts[0].StartsWith("HTTP/", StringComparison.Ordinal) &&
+            int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var code) ? code : 0;
+    }
+    private static XElement SuccessfulProperties(XElement response)
+    {
+        if (response.Element(Dav + "status") is { } status && StatusCode(status) is not (>= 200 and < 300))
+            throw new CloudSafetyException("WebDAV inventory contains a failed object response");
+        var result = new XElement(Dav + "prop");
+        var succeeded = false;
+        foreach (var propstat in response.Elements(Dav + "propstat"))
+        {
+            var code = StatusCode(propstat.Element(Dav + "status"));
+            if (code == 404) continue; // Optional property absent, not an absent object.
+            if (code is not (>= 200 and < 300) || propstat.Element(Dav + "prop") is not { } props)
+                throw new CloudSafetyException("WebDAV inventory contains an unverified property response");
+            succeeded = true;
+            foreach (var prop in props.Elements())
+            {
+                if (result.Element(prop.Name) is not null)
+                    throw new CloudSafetyException("Duplicate WebDAV object property");
+                result.Add(new XElement(prop));
+            }
+        }
+        if (!succeeded) throw new CloudSafetyException("WebDAV object metadata was not verified");
         return result;
     }
     public async Task DeleteAsync(string path, CancellationToken ct)

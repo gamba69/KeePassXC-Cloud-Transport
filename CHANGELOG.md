@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0] - 2026-12-13
+
+- Add an opt-in read-only operation scope for all providers, shared directory and exact metadata observations, explicit refresh, grouped metadata and batch downloads.
+- Coalesce Google and Proton path lookups within a scope. Use bounded native multi-file downloads for Proton; other providers retain individual file GETs with shared observations. No recursive backup-directory download.
+- Add request, CLI, cache, payload and timing metrics; preserve the original transport and conditional-write contracts. Reject ambiguous inventories, failed batches and unsuccessful WebDAV property responses in the new read scope.
+- Add deterministic operation-count, refresh, authentication failure and incomplete-batch regression tests for all supported providers.
+
 ## [1.0.4] - 2026-11-19
 
 - Add opt-in `CloudTransportServices.TransferProgress` with transfer IDs, byte counts, known totals, phase and direction. Rate-limit live notifications without blocking streams.

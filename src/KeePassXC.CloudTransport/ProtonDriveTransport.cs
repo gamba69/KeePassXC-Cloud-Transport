@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>Official Proton Drive CLI transport, derived from KeePassXC Cloud Sync 8.2.4 command contracts.</summary>
-public sealed class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
+public sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
 {
     private const string Root = "/my-files";
     private readonly string _executable, _prefix;
@@ -13,6 +13,8 @@ public sealed class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
     private readonly IProtonLoginLauncher? _login;
     private readonly Action<CloudTransportEvent>? _events;
     private readonly IProgress<CloudTransferProgress>? _progress;
+    private readonly CloudReadCache? _readCache;
+    private readonly CloudTransportMetrics? _metrics;
     private readonly IDisposable _usage;
     private readonly FileStream _binaryLease;
     public CloudProvider Provider => CloudProvider.ProtonDrive;
@@ -31,6 +33,8 @@ public sealed class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
         _login = services.ProtonLogin;
         _events = services.Events;
         _progress = services.TransferProgress;
+        _readCache = services.ReadCache;
+        _metrics = services.Metrics;
         _usage = ProtonCliLease.BeginUse();
         try
         {
@@ -46,9 +50,14 @@ public sealed class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
     }
     private async Task<string> RunAsync(CancellationToken ct, params string[] args)
     {
-        var output = await _runner.RunAsync(_executable, _timeout, ct, args);
-        if (output.Length > 12_000_000) throw new CloudSafetyException("Proton CLI response too large");
-        return output;
+        var started = _metrics?.BeginCli();
+        try
+        {
+            var output = await _runner.RunAsync(_executable, _timeout, ct, args);
+            if (output.Length > 12_000_000) throw new CloudSafetyException("Proton CLI response too large");
+            return output;
+        }
+        finally { if (started is long tick) _metrics!.EndCli(tick); }
     }
     private sealed record Node(string Name, string Type, DateTimeOffset Modified);
     private static string? NameOf(JsonElement node)
@@ -59,7 +68,11 @@ public sealed class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
             ok.ValueKind == JsonValueKind.True && name.TryGetProperty("value", out var value)) return value.GetString();
         return null;
     }
-    private async Task<IReadOnlyList<Node>> ListFolderAsync(string absolutePath, CancellationToken ct)
+    private Task<IReadOnlyList<Node>> ListFolderAsync(string absolutePath, CancellationToken ct)
+        => _readCache is null ? ReadFolderAsync(absolutePath, ct) :
+            _readCache.GetAsync("proton-folder", absolutePath, () => ReadFolderAsync(absolutePath, ct), ct);
+
+    private async Task<IReadOnlyList<Node>> ReadFolderAsync(string absolutePath, CancellationToken ct)
     {
         var output = await RunAsync(ct, "filesystem", "list", absolutePath, "--json");
         using var document = JsonDocument.Parse(output);

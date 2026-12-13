@@ -61,6 +61,24 @@ All paths are **relative to the selected remote prefix**, use `/`, and cannot co
 
 For Google configure `GoogleClientId`, optional publicly embedded Desktop client secret, and `GoogleRefreshTokenTarget`; pass a host browser launcher. Google refresh tokens are owned by the host's `ICloudSecretStore`. For Proton configure `ProtonCliExecutable` and a host login launcher; a safe non-shell CLI runner is included as a default. A host may inject a different `ICloudCliRunner`.
 
+## Read-only operation scopes
+
+Use `CloudTransportFactory.OpenReadScope(options, services)` to obtain a bounded observation of a single connection. `ListAsync`, `GetInfosAsync` and `GetInfoAsync` share inventories; `DownloadManyAsync` accepts explicit file paths and distinct unused local destinations. Proton uses native multi-file CLI downloads in bounded batches; the other providers use individual GETs. Never treat a scoped observation as a lock or as atomic compare-and-swap.
+
+```csharp
+using var scope = CloudTransportFactory.OpenReadScope(options, new CloudTransportServices { Secrets = secrets });
+var objects = await scope.ListAsync("backups", CancellationToken.None);
+var selected = objects.Where(x => x.Path.EndsWith(".json", StringComparison.Ordinal)).ToArray();
+// Use a private, newly created staging directory; discard all outputs if the batch fails.
+await scope.DownloadManyAsync(selected.Select((x, i) => new CloudDownloadRequest(x.Path,
+    Path.Combine(stagingDirectory, i + ".json"))).ToArray(), CancellationToken.None);
+scope.Refresh(); // No outstanding reads; re-list before relying on a new observation.
+var fresh = await scope.ListAsync("backups", CancellationToken.None);
+Console.WriteLine(scope.Metrics);
+```
+
+A scope exposes no writes. Dispose or refresh it after any external mutation. Errors never become cached absence. Concurrent reads within a scope share the operation cancellation lifetime; await them all before refresh or disposal. Only strong server ETags from S3/R2/WebDAV qualify for content reuse (`CloudReadScope.IsStrongRevision`); timestamps, sizes and weak validators do not. The application remains responsible for validating downloaded bytes and comparing observations. `CloudTransportServices.Metrics` optionally counts HTTP sends and CLI invocations for the original factory API as well. Payload counters cover confirmed transfers only; logical/cache counters describe scoped observations, not provider-internal requests.
+
 ## Byte-transfer progress
 
 The optional `CloudTransportServices.TransferProgress` callback reports the amount of file payload
