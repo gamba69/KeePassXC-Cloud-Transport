@@ -8,7 +8,7 @@ using System.Text.Json;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>Google Drive v3 files API with duplicate-name refusal and short-lived positive folder cache.</summary>
-public sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication
+internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication
 {
     private const string FilesApi = "https://www.googleapis.com/drive/v3/files";
     private const string UploadApi = "https://www.googleapis.com/upload/drive/v3/files";
@@ -40,8 +40,31 @@ public sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication
     private static string QuoteJson(string value) => "\"" + JsonEncodedText.Encode(value).ToString() + "\"";
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await _oauth.AccessTokenAsync(ct));
+        var access = await _oauth.AccessTokenAsync(ct);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
         var res = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (res.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            try { await _oauth.InvalidateAsync(access, ct).ConfigureAwait(false); }
+            catch { res.Dispose(); throw; }
+            // Only replay a safe read, with a new request and freshly verified token.
+            if (request.Method == HttpMethod.Get && request.Content is null)
+            {
+                res.Dispose();
+                using var retry = new HttpRequestMessage(request.Method, request.RequestUri);
+                foreach (var header in request.Headers)
+                    if (!header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+                        retry.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                access = await _oauth.AccessTokenAsync(ct).ConfigureAwait(false);
+                retry.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
+                res = await _http.SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (res.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    try { await _oauth.InvalidateAsync(access, ct).ConfigureAwait(false); }
+                    catch { res.Dispose(); throw; }
+                }
+            }
+        }
         if ((int)res.StatusCode is >= 300 and < 400)
         {
             res.Dispose();

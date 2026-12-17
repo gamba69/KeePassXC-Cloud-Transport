@@ -43,9 +43,11 @@ public sealed class CloudTransportMetrics
 internal sealed class CloudReadCache(CloudTransportMetrics metrics)
 {
     private readonly ConcurrentDictionary<(string Kind, string Key), Lazy<Task<object?>>> _entries = new();
+    internal bool Enabled { get; set; } = true;
     internal async Task<T> GetAsync<T>(string kind, string key, Func<Task<T>> load, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (!Enabled) return await load().ConfigureAwait(false);
         var k = (kind, key);
         var candidate = new Lazy<Task<object?>>(async () => await load().ConfigureAwait(false));
         var entry = _entries.GetOrAdd(k, candidate);
@@ -75,20 +77,32 @@ public sealed record CloudDownloadResult(string Path, bool Found);
 /// external write. Refresh and disposal require all outstanding reads to have finished.
 /// No write or CAS operation is exposed by this type.
 /// </summary>
-public sealed class CloudReadScope : IDisposable
+internal sealed class CloudReadScope : IDisposable
 {
     private readonly ICloudTransport _transport;
     private readonly CloudReadCache _cache;
     private readonly CloudTransportMetrics _metrics;
+    private readonly bool _ownsTransport;
     private bool _disposed;
 
     internal CloudReadScope(CloudConnectionOptions options, CloudTransportServices services)
     {
+        _ownsTransport = true;
         _metrics = services.Metrics ?? new CloudTransportMetrics();
         _cache = new CloudReadCache(_metrics);
         // No independently expiring Google path-ID cache may survive a refresh.
-        _transport = CloudTransportFactory.Create(options with { GoogleFolderCacheSeconds = 0 },
+        _transport = CloudTransportFactory.CreateProvider(options with { GoogleFolderCacheSeconds = 0 },
             services with { Metrics = _metrics, ReadCache = _cache });
+    }
+
+    // The managed connection holds its queue lease throughout this observation.
+    internal CloudReadScope(ICloudTransport transport, CloudReadCache cache, CloudTransportMetrics metrics)
+    {
+        _transport = transport;
+        _cache = cache;
+        _metrics = metrics;
+        _cache.Clear();
+        _cache.Enabled = true;
     }
 
     public CloudProvider Provider => _transport.Provider;
@@ -180,7 +194,10 @@ public sealed class CloudReadScope : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true; _cache.Clear(); _transport.Dispose();
+        _disposed = true;
+        _cache.Clear();
+        _cache.Enabled = false;
+        if (_ownsTransport) _transport.Dispose();
     }
 }
 

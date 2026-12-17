@@ -14,9 +14,10 @@ Each existing repository is modified exclusively by a version-bumped `.patch` ag
 - `WriteMode.Replace` -> `CloudWriteMode.Replace`.
 - `WriteMode.CreateNew` -> `CloudWriteMode.CreateNew`.
 - `RemoteFile.Path` -> `CloudObjectInfo.Path`.
-- `IConditionalWriteStore.ReadTokenAsync` -> `IConditionalCloudTransport.ReadRevisionAsync`.
-- `IConditionalWriteStore.UploadConditionalAsync` -> same method on optional new interface.
-- `SyncSafetyException` is an application exception. Translate `CloudSafetyException` and `CloudTransportException` to existing Cloud Sync status categories without treating unknown or integrity errors as ordinary outages.
+- `IConditionalWriteStore.ReadTokenAsync` -> `CloudConnection.ReadRevisionAsync` when the capability is supported.
+- `IConditionalWriteStore.UploadConditionalAsync` -> `CloudConnection.UploadConditionalAsync` when the capability is supported.
+- `SyncSafetyException` is an application exception. Translate `CloudOperationException.Issue` and caller-validation `CloudSafetyException` to application status categories. Never treat unknown outcomes or integrity errors as ordinary outages.
+- Use `await using` with the managed connection and call `CheckAsync`/`DiagnoseAsync` instead of casting to internal provider interfaces. See [Connection API 2.0](CONNECTION_API.md).
 - Preserve the old full remote path by setting `RemotePrefix = ""` for Cloud Sync. The engine already supplies its own remote directory in paths; do not prefix it twice.
 - Map existing INI `Provider`, `WebDavUrl`, `ProtonRootPath`, `S3Region`, `GoogleClientId`, refresh-token target and timeout to new options in the adapter, rather than changing saved INI content.
 - Preserve the Cloud Sync Google Desktop OAuth client ID/secret *in that application's composition root*, not in the library. This avoids an unnecessary OAuth client change.
@@ -40,8 +41,8 @@ var services = new CloudTransportServices
         SuccessHtml: successHtml,
         FailureHtml: failureHtml)
 };
-using var http = new HttpClient();
-await new GoogleOAuthSession(options, services, http).LoginAsync(ct);
+await using var connection = CloudTransportFactory.Create(options, services);
+var status = await connection.LoginAsync(ct);
 ```
 
 Only inline CSS and `data:` images/fonts are permitted on customized pages;

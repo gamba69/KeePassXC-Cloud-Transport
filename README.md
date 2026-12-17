@@ -46,11 +46,12 @@ var options = new CloudConnectionOptions
     CredentialTarget = "CardPrint/WebDAV/account"
 };
 
-using ICloudTransport transport = CloudTransportFactory.Create(options,
+await using var transport = CloudTransportFactory.Create(options,
     new CloudTransportServices { Secrets = secrets });
 
-if (!await transport.CheckConnectionAsync(CancellationToken.None))
-    throw new InvalidOperationException("Login is required");
+var status = await transport.CheckAsync(CancellationToken.None);
+if (status.Availability != CloudAvailability.Available)
+    throw new InvalidOperationException(status.Issue?.Message ?? "Connection unavailable");
 
 await transport.EnsureDirectoryAsync("backups", CancellationToken.None);
 await transport.UploadAsync("local-backup.bin", "backups/backup.bin",
@@ -61,23 +62,21 @@ All paths are **relative to the selected remote prefix**, use `/`, and cannot co
 
 For Google configure `GoogleClientId`, optional publicly embedded Desktop client secret, and `GoogleRefreshTokenTarget`; pass a host browser launcher. Google refresh tokens are owned by the host's `ICloudSecretStore`. For Proton configure `ProtonCliExecutable` and a host login launcher; a safe non-shell CLI runner is included as a default. A host may inject a different `ICloudCliRunner`.
 
-## Read-only operation scopes
+## Managed operations, diagnostics and batching
 
-Use `CloudTransportFactory.OpenReadScope(options, services)` to obtain a bounded observation of a single connection. `ListAsync`, `GetInfosAsync` and `GetInfoAsync` share inventories; `DownloadManyAsync` accepts explicit file paths and distinct unused local destinations. Proton uses native multi-file CLI downloads in bounded batches; the other providers use individual GETs. Never treat a scoped observation as a lock or as atomic compare-and-swap.
+The connection owns the provider, logical operation deadline, retry policy, events, metrics and read observation cache. `GetInfosAsync` and `DownloadManyAsync` share inventories within each call. Proton uses native multi-file CLI downloads in bounded batches. Each operation begins a fresh observation; never treat an observation as a lock or atomic compare-and-swap.
 
 ```csharp
-using var scope = CloudTransportFactory.OpenReadScope(options, new CloudTransportServices { Secrets = secrets });
-var objects = await scope.ListAsync("backups", CancellationToken.None);
+var objects = await transport.ListAsync("backups", CancellationToken.None);
 var selected = objects.Where(x => x.Path.EndsWith(".json", StringComparison.Ordinal)).ToArray();
-// Use a private, newly created staging directory; discard all outputs if the batch fails.
-await scope.DownloadManyAsync(selected.Select((x, i) => new CloudDownloadRequest(x.Path,
+var metadata = await transport.GetInfosAsync(selected.Select(x => x.Path), CancellationToken.None);
+await transport.DownloadManyAsync(selected.Select((x, i) => new CloudDownloadRequest(x.Path,
     Path.Combine(stagingDirectory, i + ".json"))).ToArray(), CancellationToken.None);
-scope.Refresh(); // No outstanding reads; re-list before relying on a new observation.
-var fresh = await scope.ListAsync("backups", CancellationToken.None);
-Console.WriteLine(scope.Metrics);
+var report = await transport.DiagnoseAsync(extended: true);
+Console.WriteLine(transport.Metrics);
 ```
 
-A scope exposes no writes. Dispose or refresh it after any external mutation. Errors never become cached absence. Concurrent reads within a scope share the operation cancellation lifetime; await them all before refresh or disposal. Only strong server ETags from S3/R2/WebDAV qualify for content reuse (`CloudReadScope.IsStrongRevision`); timestamps, sizes and weak validators do not. The application remains responsible for validating downloaded bytes and comparing observations. `CloudTransportServices.Metrics` optionally counts HTTP sends and CLI invocations for the original factory API as well. Payload counters cover confirmed transfers only; logical/cache counters describe scoped observations, not provider-internal requests.
+Only strong server ETags from S3/R2/WebDAV qualify for content reuse (`transport.IsStrongRevision`). A failed listing is never cached as absence. Writes are never automatically replayed. See [Connection API 2.0](docs/CONNECTION_API.md) for diagnostics, status, cancellation, safety and the explicit limitations of stage 1. Independent Proton session isolation and CLI lifecycle management remain stage 2; do not publish this intermediate version.
 
 ## Byte-transfer progress
 
@@ -111,14 +110,14 @@ no fabricated percentages or unstable console-output parsing.
 For cloud APIs with known conditional writes:
 
 ```csharp
-if (transport is IConditionalCloudTransport conditional)
+if (transport.Capabilities.AtomicServerCompareAndSwap)
 {
-    string? token = await conditional.ReadRevisionAsync("settings.json", ct);
-    await conditional.UploadConditionalAsync(localFile, "settings.json", token, ct);
+    string? token = await transport.ReadRevisionAsync("settings.json", ct);
+    await transport.UploadConditionalAsync(localFile, "settings.json", token, ct);
 }
 ```
 
-A `null` token means the object was definitively absent at the time of inspection. The conditional upload requests an atomic `If-None-Match: *` create. A non-null strong revision token requests `If-Match`. Providers incapable of making these server guarantees do not implement `IConditionalCloudTransport`.
+A `null` token means the object was definitively absent at the time of inspection. The conditional upload requests an atomic `If-None-Match: *` create. A non-null strong revision token requests `If-Match`. The application must verify that its chosen endpoint enforces the conditions; unsupported operations are rejected.
 
 **Important:** Remote `DownloadAsync` returns `false` only when absence is definite. Access denied, timeout, rate limit and unknown outcomes throw. Download writes a **new** local file; the calling application must choose a staging pathname and independently verify checksum before atomically replacing its settings or vault.
 
@@ -130,7 +129,7 @@ build.bat -NoPause
 build.bat -NoPause -ValidateOnly
 ```
 
-The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.1.0.4.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. The `-SkipAot` developer switch is available for intermediate local experiments; such a build is **not** qualified for release.
+The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.2.0.0.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. The `-SkipAot` developer switch is available for intermediate local experiments; such a build is **not** qualified for release.
 
 The source package requires **no third-party NuGet dependencies**. GitHub Actions runs the same build on `windows-latest`, and saves an unpublished package for each successful CI run. Neither pushes nor Git tags publish a release automatically. See [Releasing](docs/RELEASING.md) for the separate manual GitHub Release and NuGet.org Trusted Publishing workflows (no stored NuGet API key).
 

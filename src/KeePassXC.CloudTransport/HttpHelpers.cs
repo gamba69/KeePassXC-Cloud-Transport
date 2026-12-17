@@ -20,13 +20,26 @@ internal static class HttpHelpers
         var n = (int)code;
         if (code is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict or HttpStatusCode.Locked)
             throw new CloudTransportException("CONCURRENT_WRITE", CloudFailureKind.ConcurrentWrite, operation + ": conditional write rejected (HTTP " + n + ")");
-        if (code is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            throw new CloudTransportException("NEEDS_AUTH", CloudFailureKind.Authentication, operation + ": access denied (HTTP " + n + ")");
-        if (code is HttpStatusCode.TooManyRequests)
-            throw new CloudTransportException("RATE_LIMIT", CloudFailureKind.RateLimited, operation + ": rate limited");
-        if (code is HttpStatusCode.RequestTimeout || n >= 500)
+        if (code == HttpStatusCode.Unauthorized)
+            throw new CloudTransportException("NEEDS_AUTH", CloudFailureKind.Authentication, operation + ": authorization required");
+        if (code == HttpStatusCode.Forbidden)
+            throw new CloudTransportException("ACCESS_DENIED", CloudFailureKind.AccessDenied, operation + ": access denied");
+        if (code == HttpStatusCode.TooManyRequests)
+            throw new CloudTransportException("RATE_LIMIT", CloudFailureKind.RateLimited, operation + ": rate limited")
+                { RetryAfter = RetryDelay(response) };
+        if (code == HttpStatusCode.InsufficientStorage)
+            throw new CloudTransportException("QUOTA_EXCEEDED", CloudFailureKind.Quota, operation + ": insufficient storage");
+        if (code is HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout)
+            throw new CloudTransportException("OPERATION_TIMEOUT", CloudFailureKind.Transient, operation + ": request timed out");
+        if (n >= 500)
             throw new CloudTransportException("TEMPORARY", CloudFailureKind.Transient, operation + ": remote service unavailable (HTTP " + n + ")");
         throw new HttpRequestException(operation + ": HTTP " + n, null, code);
+    }
+    internal static TimeSpan? RetryDelay(HttpResponseMessage response)
+    {
+        var header = response.Headers.RetryAfter;
+        var delay = header?.Delta ?? (header?.Date is { } date ? date - DateTimeOffset.UtcNow : null);
+        return delay is { } value ? (value < TimeSpan.Zero ? TimeSpan.Zero : value) : null;
     }
     internal static async Task<JsonDocument> ReadJsonLimitedAsync(HttpResponseMessage response, int maxBytes, CancellationToken ct)
     {

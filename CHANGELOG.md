@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.0] - 2026-12-17
+
+- Introduce a provider-neutral, asynchronously disposable connection API with private provider implementations, per-connection execution state, serialized queues, operation deadlines and read-only retry policies.
+- Add structured connection status, normalized issues and recovery actions, read-only diagnostic reports, operation events and execution metrics. Distinguish HTTP permission failures from lost authentication and preserve retry hints.
+- Reuse one provider instance for grouped metadata and native batch downloads; scope cached observations to the logical read operation. Stage downloads before publishing new local destinations. Never automatically replay writes with uncertain outcomes.
+- Add managed-connection regression scenarios and extend the credential-free NativeAOT smoke to exercise the new facade.
+- Breaking API: use `CloudTransportFactory.Create` and `CloudConnection`; provider implementations and low-level read scopes are no longer application API. See `docs/CONNECTION_API.md`.
+- Qualification: Proton CLI installation/update, independent CLI authentication profiles, detailed CLI log diagnostics and live-provider acceptance remain stage 2. Do not publish this intermediate architecture to NuGet before qualification.
+
 ## [1.1.0] - 2026-12-13
 
 - Add an opt-in read-only operation scope for all providers, shared directory and exact metadata observations, explicit refresh, grouped metadata and batch downloads.

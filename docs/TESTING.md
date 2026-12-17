@@ -10,6 +10,8 @@ The repository includes isolated tests with injected `HttpMessageHandler` and a 
 - Google refresh token, account identity verification, token caching and absent-file behavior.
 - Proton read-only session probe, login verification, prefix handling, unauthorized path and lack of CAS.
 - Error classification and unexpected operation rejection.
+- Managed connection: permission versus authentication, DNS and rate-limit retry bounds, ambiguous write refusal, staging and batch rollback, cancellation, queue and connection isolation, deadlines, configuration diagnostics, and per-connection metrics.
+- Existing provider read-scope, byte-progress and OAuth callback regressions remain mandatory; the NativeAOT smoke executes the new public API against an isolated HTTP double.
 
 **Not covered by isolated HTTP doubles:** Actual vendor OAuth login, real CLI login and update lifecycle, byte-for-byte S3 signing acceptance, cloud throttling and eventual consistency, concurrent writers on servers that ignore conditional headers, Windows Credential Manager and multi-device workflow. Run live-provider diagnostics in an isolated random namespace before production use.
 

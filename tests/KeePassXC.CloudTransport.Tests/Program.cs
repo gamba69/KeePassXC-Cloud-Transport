@@ -24,6 +24,7 @@ secrets.Write("s3", "AKIDEXAMPLE", "TEST_ONLY_SECRET");
 await Run("Google / custom OAuth callback pages", GoogleOAuthCallbackPageTests.RunAsync);
 await Run("transfers / byte progress, conditional writes, errors", TransferProgressTests.RunAsync);
 await Run("read scopes / native batches, refresh, metrics, all providers", ReadScopeTests.RunAsync);
+await Run("managed connection / diagnostics, retry, cancellation, staging and isolation", ConnectionTests.RunAsync);
 var temp = Path.Combine(Path.GetTempPath(), "cloudtransport-test-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(temp);
 try
@@ -167,9 +168,10 @@ try
             return Task.CompletedTask;
         });
     }
-    await Run("errors / HTTP auth classification", () =>
+    await Run("errors / HTTP auth and permission classification", () =>
     {
-        Assert(CloudErrorClassifier.Classify(new HttpRequestException("denied", null, HttpStatusCode.Forbidden)) == CloudFailureKind.Authentication, "auth classify");
+        Assert(CloudErrorClassifier.Classify(new HttpRequestException("denied", null, HttpStatusCode.Forbidden)) == CloudFailureKind.AccessDenied, "permission classify");
+        Assert(CloudErrorClassifier.Classify(new HttpRequestException("unauthorized", null, HttpStatusCode.Unauthorized)) == CloudFailureKind.Authentication, "auth classify");
         return Task.CompletedTask;
     });
 }

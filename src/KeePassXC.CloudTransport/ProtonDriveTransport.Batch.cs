@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace KeePassXC.CloudTransport;
 
-public sealed partial class ProtonDriveTransport
+internal sealed partial class ProtonDriveTransport
 {
     // Official CLI download accepts multiple explicitly named remote paths followed
     // by a local folder. Never download the entire versions folder (it also contains KDBX).

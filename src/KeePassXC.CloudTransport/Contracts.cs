@@ -76,7 +76,9 @@ public sealed record CloudTransportServices
     public IProgress<CloudTransferProgress>? TransferProgress { get; init; }
     /// <summary>Optional aggregate counters; never contain file paths or credentials.</summary>
     public CloudTransportMetrics? Metrics { get; init; }
-    // Only OpenReadScope supplies this cache; it is never used for mutable transports.
+    /// <summary>Structured, redacted events for the managed connection. Do not block or re-enter the connection.</summary>
+    public Action<CloudOperationEvent>? OperationEvents { get; init; }
+    // Managed connections activate this cache only inside a bounded read observation.
     internal CloudReadCache? ReadCache { get; init; }
     /// <summary>For deterministic tests; production should leave null.</summary>
     public HttpMessageHandler? HttpHandler { get; init; }
@@ -87,7 +89,7 @@ public sealed record CloudObjectInfo(string Path, DateTimeOffset ModifiedUtc, lo
 public enum CloudWriteMode { Replace, CreateNew }
 public sealed record CloudCapabilities(bool ConditionalReplace, bool ConditionalCreate, bool AtomicServerCompareAndSwap);
 
-public interface ICloudTransport : IDisposable
+internal interface ICloudTransport : IDisposable
 {
     CloudProvider Provider { get; }
     CloudCapabilities Capabilities { get; }
@@ -104,24 +106,25 @@ public interface ICloudTransport : IDisposable
 }
 
 /// <summary>Revision tokens are opaque. Conditional operations MUST be enforced by server atomically.</summary>
-public interface IConditionalCloudTransport
+internal interface IConditionalCloudTransport
 {
     Task<string?> ReadRevisionAsync(string path, CancellationToken ct);
     Task UploadConditionalAsync(string source, string path, string? observedRevision, CancellationToken ct);
 }
 
-public interface ICloudAuthentication
+internal interface ICloudAuthentication
 {
     /// <summary>Interactive authorization, followed by a real read-only session probe.</summary>
     Task<bool> LoginAsync(CancellationToken ct);
 }
 
-public enum CloudFailureKind { Authentication, Configuration, RateLimited, Transient, ConcurrentWrite, Safety, Unknown }
+public enum CloudFailureKind { Authentication, Configuration, RateLimited, Transient, ConcurrentWrite, Safety, Unknown, AccessDenied, Quota }
 public sealed class CloudTransportException(string code, CloudFailureKind kind, string message, Exception? inner = null)
     : Exception(message, inner)
 {
     public string Code { get; } = code;
     public CloudFailureKind Kind { get; } = kind;
+    public TimeSpan? RetryAfter { get; init; }
 }
 public sealed class CloudSafetyException(string message) : Exception(message);
 
@@ -129,9 +132,12 @@ public static class CloudErrorClassifier
 {
     public static CloudFailureKind Classify(Exception exception) => exception switch
     {
+        CloudOperationException managed => managed.Issue.Kind,
         CloudTransportException typed => typed.Kind,
         CloudSafetyException => CloudFailureKind.Safety,
-        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } => CloudFailureKind.Authentication,
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized } => CloudFailureKind.Authentication,
+        HttpRequestException { StatusCode: HttpStatusCode.Forbidden } => CloudFailureKind.AccessDenied,
+        HttpRequestException { StatusCode: HttpStatusCode.InsufficientStorage } => CloudFailureKind.Quota,
         HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } => CloudFailureKind.RateLimited,
         HttpRequestException { StatusCode: HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed or HttpStatusCode.Locked } => CloudFailureKind.ConcurrentWrite,
         HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout } => CloudFailureKind.Transient,

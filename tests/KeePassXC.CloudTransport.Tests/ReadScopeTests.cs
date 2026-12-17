@@ -74,6 +74,12 @@ internal static class ReadScopeTests
                 scope.Refresh(); handler.Revision = "v2";
                 Check((await scope.GetInfosAsync(new[] { "items/a.json" }, default))["items/a.json"]?.Revision == "\"v2\"" &&
                     scope.Metrics.HttpRequests == 2, provider + " refresh uses new revision");
+                await using var connection = CloudTransportFactory.Create(options, new CloudTransportServices { Secrets = secrets, HttpHandler = handler });
+                var managed = await connection.GetInfosAsync(new[] { "items/a.json", "items/b.json" });
+                Check(managed.Count == 2 && connection.Metrics.HttpRequests == 1, provider + " facade groups metadata");
+                handler.Revision = "v3";
+                Check((await connection.GetInfosAsync(new[] { "items/a.json" }))["items/a.json"]?.Revision == "\"v3\"" &&
+                    connection.Metrics.HttpRequests == 2, provider + " facade does not reuse stale observations");
             }
             var googleHandler = new GoogleHandler();
             using (var scope = CloudTransportFactory.OpenReadScope(new CloudConnectionOptions
@@ -90,6 +96,30 @@ internal static class ReadScopeTests
                 scope.Refresh();
                 _ = await scope.ListAsync("vault", default);
                 Check(scope.Metrics.HttpRequests == count + 2, "Google refresh invalidates path and child listing together");
+            }
+            await using (var connection = CloudTransportFactory.Create(new CloudConnectionOptions
+            {
+                Provider = CloudProvider.GoogleDrive, GoogleClientId = "demo-client", GoogleRefreshTokenTarget = "google-refresh",
+                GoogleExpectedAccount = "demo@example.test"
+            }, new CloudTransportServices { Secrets = secrets, HttpHandler = googleHandler }))
+            {
+                var first = await connection.GetInfosAsync(new[] { "vault/a.json", "vault/b.json" });
+                var calls = connection.Metrics.HttpRequests;
+                var next = await connection.GetInfosAsync(new[] { "vault/a.json", "vault/b.json" });
+                Check(first.Values.All(x => x is not null) && next.Values.All(x => x is not null) &&
+                    calls == 4 && connection.Metrics.HttpRequests == calls + 2, "Google facade reuses verified token but refreshes inventory");
+            }
+            var managedCli = new BatchCli();
+            await using (var connection = CloudTransportFactory.Create(new CloudConnectionOptions
+            {
+                Provider = CloudProvider.ProtonDrive, ProtonCliExecutable = executable
+            }, new CloudTransportServices { Secrets = secrets, Cli = managedCli }))
+            {
+                var requests = Enumerable.Range(0, 30).Select(i => new CloudDownloadRequest(
+                    "vault/versions/" + i + ".json", Path.Combine(dir, "managed-" + i))).ToArray();
+                Check((await connection.DownloadManyAsync(requests)).All(x => x.Found) && managedCli.Lists == 3 &&
+                    managedCli.Downloads == 2 && !connection.SupportsIndependentAuthenticationProfiles,
+                    "Proton facade retains native batching and discloses shared-session limitation");
             }
             Check(CloudReadScope.IsStrongRevision(CloudProvider.S3, "\"abc\"") &&
                 !CloudReadScope.IsStrongRevision(CloudProvider.ProtonDrive, "\"abc\"") &&

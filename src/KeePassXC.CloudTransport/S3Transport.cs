@@ -9,7 +9,7 @@ using System.Xml.Linq;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>AWS Signature V4 REST transport; path-style bucket addressing (also Cloudflare R2).</summary>
-public sealed class S3Transport : ICloudTransport, IConditionalCloudTransport
+internal sealed class S3Transport : ICloudTransport, IConditionalCloudTransport
 {
     private readonly CloudProvider _provider;
     private readonly string _bucket, _region, _keyId, _secret, _prefix;

@@ -7,13 +7,16 @@
 A consumer composes:
 
 ```
-Consumer app -> CloudTransportFactory -> ICloudTransport
-                          |                 |-- GoogleDriveTransport / GoogleOAuthSession
-                          |                 |-- ProtonDriveTransport / ICloudCliRunner
-                          |                 |-- S3Transport (also R2)
-                          |                 `-- WebDavTransport
+Consumer app -> CloudTransportFactory -> CloudConnection (public API)
+                          |                 |-- execution policy, diagnostics and observations
+                          |                 |-- internal GoogleDriveTransport / GoogleOAuthSession
+                          |                 |-- internal ProtonDriveTransport / ICloudCliRunner
+                          |                 |-- internal S3Transport (also R2)
+                          |                 `-- internal WebDavTransport
                           `-> host ICloudSecretStore / ICloudBrowserLauncher
 ```
+
+See [Connection API 2.0](CONNECTION_API.md) for the execution and diagnostic contracts.
 
 The package is `net10.0` and source-compatible with NativeAOT. It uses System.Net.Http, System.Text.Json, System.Security.Cryptography, System.Xml and optionally System.Diagnostics.Process, without Windows-only APIs or UI libraries.
 
@@ -21,7 +24,7 @@ The package is `net10.0` and source-compatible with NativeAOT. It uses System.Ne
 
 `DownloadAsync` returns false only for a *definitively missing* remote object. All ambiguous results are exceptions. For data safety, a download destination must not already exist; the caller chooses an isolated staging path, verifies a digest and replaces its own file transactionally.
 
-`IConditionalCloudTransport` is an optional interface implemented only by S3 and WebDAV. It enforces revision preconditions on the remote HTTP request. The consumer must treat provider capability reports as part of its safety policy and must not emulate server CAS with a separate read and write.
+The managed connection exposes conditional operations through its capability flags. The internal S3/R2 and WebDAV adapters enforce revision preconditions on the remote HTTP request. Consumers must verify endpoint semantics and must not emulate server CAS with a separate read and write.
 
 ## Google Drive
 

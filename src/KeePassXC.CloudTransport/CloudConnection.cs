@@ -1,0 +1,356 @@
+using System.Diagnostics;
+
+namespace KeePassXC.CloudTransport;
+
+/// <summary>Provider-neutral connection. Operations are serialized per instance. Dispose asynchronously.
+/// The host owns its credential store and must use separate credential targets for independent profiles.
+/// Proton uses the CLI's existing OS-user session until profile isolation is supported.</summary>
+public sealed class CloudConnection : IAsyncDisposable
+{
+    private readonly CloudConnectionOptions _options;
+    private readonly CloudTransportServices _services;
+    private readonly CloudExecutionPolicy _policy;
+    private readonly CloudTransportMetrics _metrics = new();
+    private readonly CloudReadCache _readCache;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _closeGate = new();
+    private ICloudTransport? _provider;
+    private Task? _closeTask;
+    private int _closed;
+    private long _operations, _attempts, _retries, _failures, _cancellations, _queueTicks, _executionTicks;
+    private CloudConnectionStatus _status = new(CloudAvailability.Unknown, CloudAuthenticationState.Unknown, DateTimeOffset.UtcNow);
+
+    internal CloudConnection(CloudConnectionOptions options, CloudTransportServices services, CloudExecutionPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(services.Secrets);
+        policy.Validate(options.Timeout);
+        _options = options with { GoogleFolderCacheSeconds = 0 };
+        _readCache = new CloudReadCache(_metrics) { Enabled = false };
+        var legacyEvents = services.Events;
+        _services = services with { Metrics = _metrics, ReadCache = _readCache,
+            Events = legacyEvents is null ? null : e => { try { legacyEvents(e); } catch (Exception) { } } };
+        _policy = policy;
+    }
+
+    public Guid ConnectionId { get; } = Guid.NewGuid();
+    public CloudProvider Provider => _options.Provider;
+    public CloudCapabilities Capabilities => Provider is CloudProvider.S3 or CloudProvider.CloudflareR2 or CloudProvider.WebDav
+        ? new(true, true, true) : new(false, false, false);
+    public bool SupportsInteractiveLogin => Provider is CloudProvider.GoogleDrive or CloudProvider.ProtonDrive;
+    public bool SupportsNativeBatchDownload => Provider == CloudProvider.ProtonDrive;
+    public bool HasLiveByteProgress => Provider != CloudProvider.ProtonDrive;
+    public bool SupportsIndependentAuthenticationProfiles => Provider != CloudProvider.ProtonDrive;
+    public CloudConnectionStatus LastStatus => Volatile.Read(ref _status);
+    public CloudMetricsSnapshot Metrics => _metrics.Snapshot();
+    public CloudExecutionSnapshot ExecutionMetrics => new(Interlocked.Read(ref _operations), Interlocked.Read(ref _attempts),
+        Interlocked.Read(ref _retries), Interlocked.Read(ref _failures), Interlocked.Read(ref _cancellations),
+        TimeSpan.FromTicks(Interlocked.Read(ref _queueTicks)), TimeSpan.FromTicks(Interlocked.Read(ref _executionTicks)));
+
+    private ICloudTransport GetProvider() => _provider ??= CloudTransportFactory.CreateProvider(_options, _services);
+    private void Observe(CloudConnectionStatus value) => Volatile.Write(ref _status, value);
+    private static CloudConnectionStatus Available() => new(CloudAvailability.Available, CloudAuthenticationState.Authenticated, DateTimeOffset.UtcNow);
+    private static CloudConnectionStatus Failed(CloudIssue issue)
+    {
+        var code = issue.CauseCode ?? issue.Code;
+        var auth = code switch
+        {
+            "AUTH_REQUIRED" => CloudAuthenticationState.AuthenticationRequired,
+            "ACCESS_DENIED" => CloudAuthenticationState.AccessDenied,
+            "CONFIGURATION" or "CLI_MISSING" => CloudAuthenticationState.NotConfigured,
+            _ => CloudAuthenticationState.Unknown
+        };
+        var availability = code switch
+        {
+            "NETWORK_UNAVAILABLE" or "DNS_FAILURE" or "TLS_FAILURE" or "OPERATION_TIMEOUT" or "SERVICE_UNAVAILABLE" or "HTTP_TRANSPORT_FAILURE" => CloudAvailability.Unavailable,
+            _ => CloudAvailability.Unknown
+        };
+        return new(availability, auth, DateTimeOffset.UtcNow, issue);
+    }
+
+    private void Report(Guid id, CloudOperation operation, CloudOperationPhase phase, int attempt, long start, CloudIssue? issue = null)
+    {
+        // Host callback failure cannot change an operation result. Callbacks must not synchronously re-enter this connection.
+        try { _services.OperationEvents?.Invoke(new(ConnectionId, id, Provider, operation, phase, attempt, Stopwatch.GetElapsedTime(start), issue)); }
+        catch (Exception) { }
+    }
+
+    private async Task<T> ExecuteAsync<T>(CloudOperation operation, bool retryRead, bool mutation,
+        Func<ICloudTransport, CancellationToken, Task<T>> work, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
+        var id = Guid.NewGuid();
+        var start = Stopwatch.GetTimestamp();
+        Interlocked.Increment(ref _operations);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(operation == CloudOperation.Login ? _policy.AuthenticationTimeout : _policy.OperationTimeout ?? _options.Timeout);
+        var token = deadline.Token;
+        var acquired = false;
+        var dispatched = false;
+        var attempt = 0;
+        long? executionStart = null;
+        Report(id, operation, CloudOperationPhase.Queued, attempt, start);
+        try
+        {
+            await _gate.WaitAsync(token).ConfigureAwait(false);
+            acquired = true;
+            Interlocked.Add(ref _queueTicks, Stopwatch.GetElapsedTime(start).Ticks);
+            executionStart = Stopwatch.GetTimestamp();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                attempt++;
+                Interlocked.Increment(ref _attempts);
+                Report(id, operation, CloudOperationPhase.Running, attempt, start);
+                try
+                {
+                    var transport = GetProvider();
+                    token.ThrowIfCancellationRequested();
+                    dispatched = true;
+                    var result = await work(transport, token).ConfigureAwait(false);
+                    // A confirmed successful write is never converted to an ambiguous failure merely
+                    // because the cancellation token raced with the provider acknowledgement.
+                    Observe(Available());
+                    Report(id, operation, CloudOperationPhase.Completed, attempt, start);
+                    return result;
+                }
+                catch (Exception e) when (!(e is OperationCanceledException && token.IsCancellationRequested))
+                {
+                    var issue = CloudIssues.For(e);
+                    if (retryRead && issue.Retryable && attempt < _policy.MaxReadAttempts && !token.IsCancellationRequested)
+                    {
+                        var backoff = TimeSpan.FromTicks(Math.Min(_policy.MaximumRetryDelay.Ticks,
+                            _policy.InitialRetryDelay.Ticks * (1L << (attempt - 1))));
+                        if (issue.RetryAfter is { } serverDelay && serverDelay > _policy.MaximumRetryDelay)
+                            throw new CloudOperationException(issue);
+                        if (issue.RetryAfter is { } delay && delay > backoff) backoff = delay;
+                        Interlocked.Increment(ref _retries);
+                        Report(id, operation, CloudOperationPhase.Retrying, attempt, start, issue);
+                        await Task.Delay(backoff, token).ConfigureAwait(false);
+                        continue;
+                    }
+                    throw new CloudOperationException(issue);
+                }
+            }
+        }
+        catch (ObjectDisposedException) when (!dispatched && Volatile.Read(ref _closed) != 0) { throw; }
+        catch (Exception e)
+        {
+            var cancelled = ct.IsCancellationRequested && (e is OperationCanceledException || deadline.IsCancellationRequested);
+            var issue = cancelled ? CloudIssues.Cancelled() : deadline.IsCancellationRequested ? CloudIssues.Timeout() : CloudIssues.For(e);
+            if (mutation && dispatched && (cancelled || issue.Kind is CloudFailureKind.Transient or CloudFailureKind.Unknown or CloudFailureKind.Safety ||
+                operation == CloudOperation.EnsureDirectory || (operation == CloudOperation.Upload && !Capabilities.AtomicServerCompareAndSwap)))
+                issue = CloudIssues.AfterMutation(issue);
+            if (cancelled) Interlocked.Increment(ref _cancellations); else Interlocked.Increment(ref _failures);
+            if (acquired && (!cancelled || issue.WriteOutcomeUnknown || operation == CloudOperation.Login)) Observe(Failed(issue));
+            Report(id, operation, cancelled ? CloudOperationPhase.Cancelled : CloudOperationPhase.Failed, attempt, start, issue);
+            if (cancelled && !issue.WriteOutcomeUnknown) throw new OperationCanceledException(ct);
+            throw new CloudOperationException(issue);
+        }
+        finally
+        {
+            if (executionStart is long tick) Interlocked.Add(ref _executionTicks, Stopwatch.GetElapsedTime(tick).Ticks);
+            if (acquired) _gate.Release();
+            else Interlocked.Add(ref _queueTicks, Stopwatch.GetElapsedTime(start).Ticks);
+        }
+    }
+
+    public async Task<CloudConnectionStatus> CheckAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            return await ExecuteAsync(CloudOperation.Check, true, false, async (p, token) =>
+            {
+                _metrics.Logical();
+                if (!await p.CheckConnectionAsync(token).ConfigureAwait(false)) throw new CloudOperationException(CloudIssues.Auth());
+                return Available();
+            }, ct).ConfigureAwait(false);
+        }
+        catch (CloudOperationException e) { return Failed(e.Issue); }
+    }
+
+    public async Task<CloudConnectionStatus> LoginAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            return await ExecuteAsync(CloudOperation.Login, false, false, async (p, token) =>
+            {
+                if (p is not ICloudAuthentication authentication) throw new CloudOperationException(CloudIssues.Unsupported());
+                Observe(new(CloudAvailability.Unknown, CloudAuthenticationState.Authenticating, DateTimeOffset.UtcNow));
+                _metrics.Logical();
+                if (!await authentication.LoginAsync(token).ConfigureAwait(false)) throw new CloudOperationException(CloudIssues.Auth());
+                return Available();
+            }, ct).ConfigureAwait(false);
+        }
+        catch (CloudOperationException e) { return Failed(e.Issue); }
+    }
+
+    /// <summary>Read-only diagnostic. Extended mode verifies the selected remote prefix, not just the account probe.</summary>
+    public async Task<CloudDiagnosticReport> DiagnoseAsync(bool extended = false, CancellationToken ct = default)
+    {
+        var steps = new List<CloudDiagnosticStep>();
+        CloudConnectionStatus status;
+        try
+        {
+            status = await ExecuteAsync(CloudOperation.Check, false, false, async (p, token) =>
+            {
+                steps.Add(new("CONFIGURATION", CloudDiagnosticState.Passed));
+                _metrics.Logical();
+                if (!await p.CheckConnectionAsync(token).ConfigureAwait(false)) throw new CloudOperationException(CloudIssues.Auth());
+                steps.Add(new("CONNECTION_AND_AUTHENTICATION", CloudDiagnosticState.Passed));
+                if (extended)
+                {
+                    using var scope = new CloudReadScope(p, _readCache, _metrics);
+                    _ = await scope.ListAsync("", token).ConfigureAwait(false);
+                    steps.Add(new("REMOTE_ROOT_LIST", CloudDiagnosticState.Passed));
+                }
+                else steps.Add(new("REMOTE_ROOT_LIST", CloudDiagnosticState.NotRun));
+                return Available();
+            }, ct).ConfigureAwait(false);
+        }
+        catch (CloudOperationException e)
+        {
+            status = Failed(e.Issue);
+            string[] codes = ["CONFIGURATION", "CONNECTION_AND_AUTHENTICATION", "REMOTE_ROOT_LIST"];
+            if (steps.Count < codes.Length) steps.Add(new(codes[steps.Count], CloudDiagnosticState.Failed, e.Issue));
+            while (steps.Count < codes.Length) steps.Add(new(codes[steps.Count], CloudDiagnosticState.NotRun));
+        }
+        return new(ConnectionId, Provider, status, steps.AsReadOnly(), Metrics);
+    }
+
+    private Task<T> ReadAsync<T>(CloudOperation operation, Func<ICloudTransport, CancellationToken, Task<T>> action, CancellationToken ct)
+        => ExecuteAsync(operation, true, false, (p, token) => { _metrics.Logical(); return action(p, token); }, ct);
+    private Task WriteAsync(CloudOperation operation, Func<ICloudTransport, CancellationToken, Task> action, CancellationToken ct)
+        => ExecuteAsync(operation, false, true, async (p, token) => { _metrics.Logical(); await action(p, token).ConfigureAwait(false); return true; }, ct);
+
+    public Task<IReadOnlyList<CloudObjectInfo>> ListAsync(string directory, CancellationToken ct = default)
+        => ExecuteAsync(CloudOperation.List, true, false, async (p, token) =>
+        {
+            using var scope = new CloudReadScope(p, _readCache, _metrics);
+            return await scope.ListAsync(directory, token).ConfigureAwait(false);
+        }, ct);
+    public Task<CloudObjectInfo?> GetInfoAsync(string path, CancellationToken ct = default)
+        => ReadAsync(CloudOperation.Metadata, (p, token) => p.GetInfoAsync(CloudPath.Normalize(path), token), ct);
+    public Task<IReadOnlyDictionary<string, CloudObjectInfo?>> GetInfosAsync(IEnumerable<string> paths, CancellationToken ct = default)
+    {
+        var requested = paths.ToArray();
+        return ExecuteAsync(CloudOperation.MetadataMany, true, false, async (p, token) =>
+        {
+            using var scope = new CloudReadScope(p, _readCache, _metrics);
+            return await scope.GetInfosAsync(requested, token).ConfigureAwait(false);
+        }, ct);
+    }
+    public Task<bool> DownloadAsync(string path, string destination, CancellationToken ct = default)
+    {
+        path = CloudPath.Normalize(path);
+        destination = Path.GetFullPath(destination);
+        return ReadAsync(CloudOperation.Download, async (p, token) =>
+        {
+            using var stage = new DownloadStage(destination);
+            var found = await p.DownloadAsync(path, stage.Payload, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (found) stage.Publish();
+            return found;
+        }, ct);
+    }
+    public Task<IReadOnlyList<CloudDownloadResult>> DownloadManyAsync(IReadOnlyList<CloudDownloadRequest> requests, CancellationToken ct = default)
+    {
+        var batch = requests.Select(r => new CloudDownloadRequest(CloudPath.Normalize(r.Path), Path.GetFullPath(r.Destination))).ToArray();
+        if (batch.Select(r => r.Path).Distinct(StringComparer.Ordinal).Count() != batch.Length ||
+            batch.Select(r => r.Destination).Distinct(StringComparer.OrdinalIgnoreCase).Count() != batch.Length)
+            throw new CloudSafetyException("Batch requires distinct paths and destinations");
+        return ExecuteAsync(CloudOperation.DownloadMany, true, false, async (p, token) =>
+        {
+            var stages = new List<DownloadStage>();
+            try
+            {
+                foreach (var request in batch) stages.Add(new DownloadStage(request.Destination));
+                using var scope = new CloudReadScope(p, _readCache, _metrics);
+                var result = await scope.DownloadManyAsync(batch.Select((r, i) => new CloudDownloadRequest(r.Path, stages[i].Payload)).ToArray(), token).ConfigureAwait(false);
+                if (result.Count != batch.Length || result.Where((r, i) => r.Path != batch[i].Path).Any())
+                    throw new CloudSafetyException("Unexpected batch result");
+                token.ThrowIfCancellationRequested();
+                for (var i = 0; i < result.Count; i++) if (result[i].Found) stages[i].Publish();
+                return result;
+            }
+            catch
+            {
+                foreach (var stage in stages) stage.Rollback();
+                throw;
+            }
+            finally { foreach (var stage in stages) stage.Dispose(); }
+        }, ct);
+    }
+    public Task EnsureDirectoryAsync(string directory, CancellationToken ct = default)
+    {
+        directory = CloudPath.Normalize(directory, true);
+        return WriteAsync(CloudOperation.EnsureDirectory, (p, token) => p.EnsureDirectoryAsync(directory, token), ct);
+    }
+    public Task UploadAsync(string source, string path, CloudWriteMode mode, CancellationToken ct = default)
+    {
+        path = CloudPath.Normalize(path);
+        source = Path.GetFullPath(source);
+        if (!Enum.IsDefined(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
+        if (!File.Exists(source)) throw new FileNotFoundException("Local upload source does not exist");
+        return WriteAsync(CloudOperation.Upload, (p, token) => p.UploadAsync(source, path, mode, token), ct);
+    }
+    public Task DeleteAsync(string path, CancellationToken ct = default)
+    {
+        path = CloudPath.Normalize(path);
+        return WriteAsync(CloudOperation.Delete, (p, token) => p.DeleteAsync(path, token), ct);
+    }
+    public Task<string?> ReadRevisionAsync(string path, CancellationToken ct = default)
+        => ReadAsync(CloudOperation.Revision, (p, token) => Conditional(p).ReadRevisionAsync(CloudPath.Normalize(path), token), ct);
+    public Task UploadConditionalAsync(string source, string path, string? observedRevision, CancellationToken ct = default)
+    {
+        path = CloudPath.Normalize(path);
+        source = Path.GetFullPath(source);
+        if (!File.Exists(source)) throw new FileNotFoundException("Local upload source does not exist");
+        if (!Capabilities.AtomicServerCompareAndSwap) throw new CloudOperationException(CloudIssues.Unsupported());
+        if (observedRevision is not null && !IsStrongRevision(observedRevision))
+            throw new CloudSafetyException("Conditional writes require a strong revision token");
+        return WriteAsync(CloudOperation.ConditionalUpload, (p, token) => Conditional(p).UploadConditionalAsync(source, path, observedRevision, token), ct);
+    }
+    public bool IsStrongRevision(string? revision) => CloudReadScope.IsStrongRevision(Provider, revision);
+    private static IConditionalCloudTransport Conditional(ICloudTransport transport)
+        => transport as IConditionalCloudTransport ?? throw new CloudOperationException(CloudIssues.Unsupported());
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_closeGate) return new ValueTask(_closeTask ??= CloseAsync());
+    }
+    private async Task CloseAsync()
+    {
+        Volatile.Write(ref _closed, 1);
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try { _provider?.Dispose(); _provider = null; }
+        finally { _gate.Release(); }
+    }
+
+    // The caller owns the destination directory exclusively for the duration of the operation.
+    // Stage beside the destination so publication is a same-volume, no-overwrite rename.
+    private sealed class DownloadStage : IDisposable
+    {
+        private readonly string _destination, _folder;
+        private bool _published;
+        internal string Payload { get; }
+        internal DownloadStage(string destination)
+        {
+            _destination = destination;
+            if (File.Exists(destination) || Directory.Exists(destination)) throw new IOException("Download destination already exists");
+            var parent = Path.GetDirectoryName(destination) ?? throw new IOException("Invalid download destination");
+            _folder = Path.Combine(parent, ".cloudtransport-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_folder);
+            Payload = Path.Combine(_folder, "payload");
+        }
+        internal void Publish() { File.Move(Payload, _destination, overwrite: false); _published = true; }
+        internal void Rollback() { if (_published) TryDelete(() => File.Delete(_destination)); }
+        public void Dispose() => TryDelete(() => Directory.Delete(_folder, true));
+        private static void TryDelete(Action action)
+        {
+            try { action(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+}

@@ -8,7 +8,7 @@ using System.Xml.Linq;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>HTTPS WebDAV transport; conditional writes require strong server ETags.</summary>
-public sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransport
+internal sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransport
 {
     private static readonly XNamespace Dav = "DAV:";
     private readonly Uri _base;

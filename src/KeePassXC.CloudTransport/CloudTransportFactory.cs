@@ -2,14 +2,18 @@ namespace KeePassXC.CloudTransport;
 
 public static class CloudTransportFactory
 {
-    public static CloudReadScope OpenReadScope(CloudConnectionOptions options, CloudTransportServices services)
+    /// <summary>Create an isolated managed connection. Provider configuration is checked when first used.</summary>
+    public static CloudConnection Create(CloudConnectionOptions options, CloudTransportServices services,
+        CloudExecutionPolicy? policy = null) => new(options, services, policy ?? new());
+
+    internal static CloudReadScope OpenReadScope(CloudConnectionOptions options, CloudTransportServices services)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(services);
         return new CloudReadScope(options, services);
     }
 
-    public static ICloudTransport Create(CloudConnectionOptions options, CloudTransportServices services)
+    internal static ICloudTransport CreateProvider(CloudConnectionOptions options, CloudTransportServices services)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(services);

@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>Official Proton Drive CLI transport, derived from KeePassXC Cloud Sync 8.2.4 command contracts.</summary>
-public sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
+internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
 {
     private const string Root = "/my-files";
     private readonly string _executable, _prefix;

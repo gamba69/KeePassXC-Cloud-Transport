@@ -8,7 +8,7 @@ using System.Text.Json;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>Desktop OAuth + PKCE with independent host-provided credential storage.</summary>
-public sealed class GoogleOAuthSession
+internal sealed class GoogleOAuthSession
 {
     private const string TokenEndpoint = "https://oauth2.googleapis.com/token";
     private readonly CloudConnectionOptions _options;
@@ -58,9 +58,11 @@ public sealed class GoogleOAuthSession
         return code switch
         {
             "invalid_grant" => new("OAUTH_INVALID_GRANT", CloudFailureKind.Authentication, "Google OAuth refresh token is expired or revoked"),
-            "access_denied" => new("OAUTH_ACCESS_DENIED", CloudFailureKind.Authentication, "Google OAuth access denied"),
+            "access_denied" => new("OAUTH_ACCESS_DENIED", CloudFailureKind.AccessDenied, "Google OAuth access denied"),
             "invalid_client" or "unauthorized_client" => new("OAUTH_INVALID_CLIENT", CloudFailureKind.Configuration, "Google OAuth application rejected"),
             "temporarily_unavailable" => new("OAUTH_TEMPORARY", CloudFailureKind.Transient, "Google OAuth temporary failure"),
+            _ when status == HttpStatusCode.Unauthorized => new("NEEDS_AUTH", CloudFailureKind.Authentication, "Google OAuth authorization required"),
+            _ when status == HttpStatusCode.Forbidden => new("ACCESS_DENIED", CloudFailureKind.AccessDenied, "Google OAuth access denied"),
             _ when status == HttpStatusCode.TooManyRequests => new("RATE_LIMIT", CloudFailureKind.RateLimited, "Google OAuth request rate limited"),
             _ when (int)status >= 500 => new("OAUTH_TEMPORARY", CloudFailureKind.Transient, "Google OAuth service temporarily unavailable"),
             _ => new("OAUTH_REJECTED", CloudFailureKind.Configuration, "Google OAuth rejected request (HTTP " + (int)status + ")")
@@ -70,8 +72,19 @@ public sealed class GoogleOAuthSession
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint) { Content = new FormUrlEncodedContent(fields) };
         using var res = await _http.SendAsync(req, ct);
+        if (res.StatusCode == HttpStatusCode.TooManyRequests) HttpHelpers.Ensure(res, "Google OAuth");
         if (!res.IsSuccessStatusCode) throw OAuthFailure(res.StatusCode, await res.Content.ReadAsStringAsync(ct));
         return await HttpHelpers.ReadJsonLimitedAsync(res, 128_000, ct);
+    }
+    internal async Task InvalidateAsync(string rejectedToken, CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (string.Equals(_accessToken, rejectedToken, StringComparison.Ordinal))
+            { _accessToken = null; _expires = default; }
+        }
+        finally { _gate.Release(); }
     }
     private void StoreAccess(JsonElement json)
     {

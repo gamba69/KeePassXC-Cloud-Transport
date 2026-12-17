@@ -10,7 +10,7 @@ public static class ProtonCliLease
     {
         lock (Gate)
         {
-            while (_updating) Monitor.Wait(Gate);
+            if (_updating) throw new CloudTransportException("CLI_UPDATING", CloudFailureKind.Transient, "Proton CLI is being updated");
             _users++;
             return new Handle(false);
         }
