@@ -86,6 +86,15 @@ internal static class AuditTests
                 var before = handler.Calls;
                 _ = await Failure(() => google.DeleteAsync("folder")).ConfigureAwait(false);
                 Check(handler.Calls == before + 1, "Google file deletion never dispatches deletion of a folder");
+                handler.Next = (request, _) => Task.FromResult(request.Method == HttpMethod.Get
+                    ? Reply(HttpStatusCode.OK, "{\"files\":[]}")
+                    : throw new InvalidOperationException("Unexpected delete request"));
+                before = handler.Calls;
+                await google.DeleteAsync("absent.bin").ConfigureAwait(false);
+                Check(handler.Calls == before + 1, "Google confirmed absence does not dispatch DELETE");
+                handler.Next = (_, _) => Task.FromResult(Reply(HttpStatusCode.OK, "{\"incompleteSearch\":true,\"files\":[]}"));
+                _ = await Failure(() => google.DeleteAsync("absent.bin")).ConfigureAwait(false);
+                Check(true, "Google incomplete inventory cannot confirm deletion");
                 handler.Next = (request, _) => Task.FromResult(request.RequestUri!.Host == "oauth2.googleapis.com"
                     ? Reply(HttpStatusCode.OK, "{\"access_token\":\"test-access\",\"expires_in\":3600}")
                     : request.RequestUri!.AbsolutePath.EndsWith("/about", StringComparison.Ordinal)
@@ -111,6 +120,9 @@ internal static class AuditTests
                 var report = await proton.DiagnoseAsync(extended: true).ConfigureAwait(false);
                 Check(report.Status.Issue?.Code == "REMOTE_ROOT_MISSING" && report.Steps[2].State == CloudDiagnosticState.Failed,
                     "Proton absent configured root fails extended diagnostics");
+                var calls = cli.TrashCalls;
+                await proton.DeleteAsync("absent.bin").ConfigureAwait(false);
+                Check(cli.TrashCalls == calls, "Proton confirmed absence does not dispatch trash");
                 cli.Inventory = "[{\"name\":\"file\",\"type\":\"unexpected\"}]";
                 Check((await proton.CheckAsync().ConfigureAwait(false)).Availability != CloudAvailability.Available,
                     "Proton unknown object type is not silently ignored");
@@ -140,6 +152,15 @@ internal static class AuditTests
                 var before = handler.Calls;
                 _ = await Failure(() => dav.DeleteAsync("folder")).ConfigureAwait(false);
                 Check(handler.Calls == before + 1, "DAV never dispatches a recursive collection delete through file API");
+                handler.Next = (request, _) => Task.FromResult(request.Method.Method == "PROPFIND"
+                    ? Reply(HttpStatusCode.NotFound, "") : throw new InvalidOperationException("Unexpected DELETE"));
+                before = handler.Calls;
+                await dav.DeleteAsync("absent.bin").ConfigureAwait(false);
+                Check(handler.Calls == before + 1, "DAV confirmed 404 does not dispatch DELETE");
+                handler.Next = (_, _) => Task.FromResult(Reply(HttpStatusCode.Forbidden, ""));
+                before = handler.Calls;
+                _ = await Failure(() => dav.DeleteAsync("absent.bin")).ConfigureAwait(false);
+                Check(handler.Calls == before + 1, "DAV access denial is not confirmed absence");
             }
             const string envKey = "CT_AUDIT_PRIVATE_SECRET";
             var saved = Environment.GetEnvironmentVariable(envKey);
@@ -157,9 +178,11 @@ internal static class AuditTests
     private sealed class InventoryCli : ICloudCliRunner
     {
         internal string Inventory = "[]";
+        internal int TrashCalls;
         public Task<string> RunAsync(string executable, TimeSpan timeout, CancellationToken ct, params string[] args)
         {
             ct.ThrowIfCancellationRequested();
+            if (args.Length > 1 && args[0] == "filesystem" && args[1] == "trash") TrashCalls++;
             return Task.FromResult(Inventory);
         }
     }

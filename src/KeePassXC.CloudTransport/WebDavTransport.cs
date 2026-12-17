@@ -274,6 +274,8 @@ internal sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransp
         // resource type first and request a conditional delete when a strong ETag is available.
         var requested = Url(path);
         using var probe = await PropFindAsync(path, 0, ct).ConfigureAwait(false);
+        // Match the existing HEAD/GET absence contract; no mutation was dispatched.
+        if (probe.StatusCode == HttpStatusCode.NotFound) return;
         var props = await ReadResourcePropertiesAsync(probe, requested, false, ct).ConfigureAwait(false);
         using var req = Request(HttpMethod.Delete, path);
         if (EntityTagHeaderValue.TryParse(props.Element(Dav + "getetag")?.Value, out var etag) && !etag.IsWeak && etag != EntityTagHeaderValue.Any)

@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.0.5] - 2026-12-17
+
+- Make single-file deletion idempotent when a provider's pre-delete observation confirms absence. Preserve type, ambiguity, authorization and uncertain mutation checks; never blindly replay a failed delete.
+- Add isolated regression coverage for missing files, invalid inventories and rejected probes.
+
 ## [2.0.4] - 2026-12-17
 
 - Fix CS0103 in the Proton CLI environment filter by using the lambda parameter instead of the enclosing foreach variable. Preserve the environment allowlist and mandatory audit tests.

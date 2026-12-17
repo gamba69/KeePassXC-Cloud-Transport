@@ -373,6 +373,8 @@ public sealed class CloudConnection : IAsyncDisposable
         if (!File.Exists(source)) throw new FileNotFoundException("Local upload source does not exist");
         return WriteAsync(CloudOperation.Upload, (p, token) => p.UploadAsync(source, path, mode, token), ct);
     }
+    /// <summary>Delete a regular file, or succeed when a validated provider lookup confirms it is absent.
+    /// A failed or ambiguous mutation is not replayed or silently accepted.</summary>
     public Task DeleteAsync(string path, CancellationToken ct = default)
     {
         path = CloudPath.Normalize(path);

@@ -275,7 +275,10 @@ internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthenticati
     }
     public async Task DeleteAsync(string path, CancellationToken ct)
     {
-        var node = await FindAsync(path, ct) ?? throw new CloudSafetyException("Google Drive object vanished before deletion");
+        // Do not infer absence from a previously cached parent identity.
+        _folders.Clear();
+        var node = await FindAsync(path, ct);
+        if (node is null) return; // Complete validated lookup; no mutation needed.
         if (node.Mime == FolderMime || node.Mime.StartsWith("application/vnd.google-apps.", StringComparison.Ordinal))
             throw new CloudSafetyException("Cannot delete a non-binary Google Drive object through the file API");
         using var req = new HttpRequestMessage(HttpMethod.Delete, FilesApi + "/" + UrlEncode(node.Id));

@@ -277,7 +277,8 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
     public async Task DeleteAsync(string path, CancellationToken ct)
     {
         var full = PathFor(path);
-        if (!await ExistsAsync(full, false, ct)) throw new CloudSafetyException("Proton object vanished before delete");
+        // ExistsAsync validates the complete path, object type and ambiguity.
+        if (!await ExistsAsync(full, false, ct)) return;
         var output = await RunAsync(ct, "filesystem", "trash", full, "--json");
         using var report = JsonDocument.Parse(output);
         if (report.RootElement.ValueKind != JsonValueKind.Array || report.RootElement.GetArrayLength() != 1 ||
