@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace KeePassXC.CloudTransport;
 
-public enum CloudOperation { Check, Login, List, Metadata, Download, DownloadMany, MetadataMany, Upload, ConditionalUpload, Revision, EnsureDirectory, Delete }
+public enum CloudOperation { Check, Login, List, Metadata, Download, DownloadMany, MetadataMany, Upload, ConditionalUpload, Revision, EnsureDirectory, Delete, WriteDiagnostic }
 public enum CloudAuthenticationState { Unknown, NotConfigured, Authenticated, AuthenticationRequired, AccessDenied, Authenticating }
 public enum CloudAvailability { Unknown, Available, Unavailable }
 public enum CloudRecoveryAction { None, Retry, CheckNetwork, CheckConfiguration, Authenticate, CheckPermissions, Wait, FreeStorage, ResolveConflict, VerifyWriteOutcome, InspectDiagnostics, UpdateDependency }
@@ -40,6 +40,8 @@ public sealed record CloudOperationEvent(Guid ConnectionId, Guid OperationId, Cl
 public sealed record CloudDiagnosticStep(string Code, CloudDiagnosticState State, CloudIssue? Issue = null);
 public sealed record CloudDiagnosticReport(Guid ConnectionId, CloudProvider Provider, CloudConnectionStatus Status,
     IReadOnlyList<CloudDiagnosticStep> Steps, CloudMetricsSnapshot TransportMetrics);
+public sealed record CloudWriteDiagnosticReport(Guid ConnectionId, CloudProvider Provider, string ProbePath,
+    IReadOnlyList<CloudDiagnosticStep> Steps, bool CleanupConfirmed, bool CleanupMayBeRequired, CloudIssue? Issue, bool PayloadVerified = false);
 public sealed record CloudExecutionSnapshot(long Operations, long Attempts, long Retries, long Failures,
     long Cancellations, TimeSpan QueueTime, TimeSpan ExecutionTime);
 
@@ -57,6 +59,13 @@ internal static class CloudIssues
         if (error is CloudTransportException typed)
         {
             if (typed.Code == "PROTON_CLI_MISSING") return Make("CLI_MISSING", typed.Kind, CloudRecoveryAction.UpdateDependency, "The required cloud CLI is missing.");
+            if (typed.Code == "DNS_FAILURE") return Make("DNS_FAILURE", typed.Kind, CloudRecoveryAction.CheckNetwork, "Proton endpoint name resolution failed. Check DNS and internet access.", true);
+            if (typed.Code == "NETWORK_UNAVAILABLE") return Make("NETWORK_UNAVAILABLE", typed.Kind, CloudRecoveryAction.CheckNetwork, "Proton network connection failed.", true);
+            if (typed.Code == "TLS_FAILURE") return Make("TLS_FAILURE", typed.Kind, CloudRecoveryAction.CheckConfiguration, "Proton TLS verification failed. Check the certificate and system clock.");
+            if (typed.Code == "CLI_INCOMPATIBLE") return Make("CLI_INCOMPATIBLE", typed.Kind, CloudRecoveryAction.UpdateDependency, "The CLI version is unsupported or unrecognized.");
+            if (typed.Code == "CLI_UPDATING") return Make("CLI_UPDATING", typed.Kind, CloudRecoveryAction.Wait, "Close active Proton connections before updating, or retry when the update has finished.", true);
+            if (typed.Code == "AUTH_REFRESH_FAILED") return Make("AUTH_REFRESH_FAILED", typed.Kind, CloudRecoveryAction.InspectDiagnostics, "Proton session refresh failed; reauthentication is not yet confirmed necessary.");
+            if (typed.Code == "PROTON_VOLUME_FAILED") return Make("PROTON_VOLUME_FAILED", typed.Kind, CloudRecoveryAction.InspectDiagnostics, "Proton could not obtain the active volume; check service and session diagnostics.");
             if (typed.Code == "CLI_TIMEOUT") return Make("OPERATION_TIMEOUT", typed.Kind, CloudRecoveryAction.Retry, "The cloud CLI exceeded its deadline.", true);
             if (typed.Code == "OPERATION_TIMEOUT") return Timeout();
             if (typed.Code is "CLI_FAILED" or "CLI_START") return Make(typed.Code, typed.Kind, CloudRecoveryAction.InspectDiagnostics, "The cloud CLI could not complete the operation.");
@@ -108,6 +117,8 @@ internal static class CloudIssues
         };
     }
 
+    internal static CloudIssue RootMissing() => Make("REMOTE_ROOT_MISSING", CloudFailureKind.Configuration, CloudRecoveryAction.CheckConfiguration, "The configured remote directory does not exist. Verify the path or provision the intended directory.");
+    internal static CloudIssue SharedProtonSession() => Make("PROTON_SHARED_SESSION", CloudFailureKind.Configuration, CloudRecoveryAction.CheckConfiguration, "Proton CLI shares one OS-user keychain session. Explicitly accept that limitation before use.");
     internal static CloudIssue Timeout() => Make("OPERATION_TIMEOUT", CloudFailureKind.Transient, CloudRecoveryAction.Retry, "The operation exceeded its deadline.", true);
     internal static CloudIssue Auth() => Make("AUTH_REQUIRED", CloudFailureKind.Authentication, CloudRecoveryAction.Authenticate, "The provider requires authorization.");
     internal static CloudIssue Unsupported() => Make("UNSUPPORTED_OPERATION", CloudFailureKind.Configuration, CloudRecoveryAction.None, "The provider does not support this operation.");

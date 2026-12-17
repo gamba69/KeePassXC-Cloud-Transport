@@ -8,7 +8,7 @@ using System.Text.Json;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>Google Drive v3 files API with duplicate-name refusal and short-lived positive folder cache.</summary>
-internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication
+internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthentication, ICloudRootProbe
 {
     private const string FilesApi = "https://www.googleapis.com/drive/v3/files";
     private const string UploadApi = "https://www.googleapis.com/upload/drive/v3/files";
@@ -93,22 +93,32 @@ internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthenticati
     private async Task<IReadOnlyList<Entry>> ReadChildrenAsync(string parentId, CancellationToken ct)
     {
         var result = new List<Entry>();
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         string? token = null;
         for (var page = 0; page < 1000; page++)
         {
             var q = "'" + parentId.Replace("'", "\\'", StringComparison.Ordinal) + "' in parents and trashed = false";
             var url = FilesApi + "?q=" + UrlEncode(q) + "&pageSize=1000&fields=" +
-                UrlEncode("nextPageToken,files(id,name,mimeType,modifiedTime,size)");
+                UrlEncode("nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size)");
             if (token is not null) url += "&pageToken=" + UrlEncode(token);
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             using var res = await SendAsync(req, ct);
             HttpHelpers.Ensure(res, "Google Drive list");
             using var json = await ReadJsonAsync(res, ct);
+            if (json.RootElement.TryGetProperty("incompleteSearch", out var incomplete) && incomplete.ValueKind != JsonValueKind.False)
+                throw new CloudSafetyException("Google Drive inventory is incomplete");
             foreach (var entry in json.RootElement.GetProperty("files").EnumerateArray())
-                result.Add(Parse(entry));
+            {
+                var item = Parse(entry);
+                if (item.Name.Contains('/') || !ids.Add(item.Id))
+                    throw new CloudSafetyException("Google Drive inventory contains an invalid name or repeated ID");
+                result.Add(item);
+            }
             if (result.Count > 100_000) throw new CloudSafetyException("Google Drive listing exceeds safety limit");
             token = json.RootElement.TryGetProperty("nextPageToken", out var next) ? next.GetString() : null;
             if (string.IsNullOrEmpty(token)) return result;
+            if (!tokens.Add(token)) throw new CloudSafetyException("Google Drive pagination repeated a token");
         }
         throw new CloudSafetyException("Google Drive pagination limit exceeded");
     }
@@ -165,6 +175,8 @@ internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthenticati
         var parent = await FolderIdAsync(folder, false, ct);
         return parent is null ? null : await OneAsync(parent, path[(cut + 1)..], ct);
     }
+    async Task<bool> ICloudRootProbe.RootExistsAsync(CancellationToken ct)
+        => await FolderIdAsync(Path("", true), false, ct).ConfigureAwait(false) is not null;
     public async Task<bool> CheckConnectionAsync(CancellationToken ct)
     {
         try { _ = await _oauth.AccessTokenAsync(ct); _ = await ChildrenAsync("root", ct); return true; }
@@ -215,7 +227,8 @@ internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthenticati
         var meter = new TransferMeter(Provider, CloudTransferDirection.Upload, _progress);
         if (existing is not null)
         {
-            if (existing.Mime == FolderMime) throw new CloudSafetyException("Cannot overwrite Google Drive directory");
+            if (existing.Mime == FolderMime || existing.Mime.StartsWith("application/vnd.google-apps.", StringComparison.Ordinal))
+                throw new CloudSafetyException("Cannot overwrite a non-binary Google Drive object");
             using var req = new HttpRequestMessage(new HttpMethod("PATCH"),
                 UploadApi + "/" + UrlEncode(existing.Id) + "?uploadType=media");
             req.Content = HttpHelpers.UploadContent(source, meter);
@@ -263,6 +276,8 @@ internal sealed class GoogleDriveTransport : ICloudTransport, ICloudAuthenticati
     public async Task DeleteAsync(string path, CancellationToken ct)
     {
         var node = await FindAsync(path, ct) ?? throw new CloudSafetyException("Google Drive object vanished before deletion");
+        if (node.Mime == FolderMime || node.Mime.StartsWith("application/vnd.google-apps.", StringComparison.Ordinal))
+            throw new CloudSafetyException("Cannot delete a non-binary Google Drive object through the file API");
         using var req = new HttpRequestMessage(HttpMethod.Delete, FilesApi + "/" + UrlEncode(node.Id));
         using var res = await SendAsync(req, ct);
         HttpHelpers.Ensure(res, "Google Drive delete");

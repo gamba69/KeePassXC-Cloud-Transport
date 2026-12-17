@@ -51,7 +51,7 @@ internal sealed class GoogleOAuthSession
             try
             {
                 using var doc = JsonDocument.Parse(json);
-                code = doc.RootElement.TryGetProperty("error", out var val) && val.ValueKind == JsonValueKind.String ? val.GetString() : null;
+                code = doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("error", out var val) && val.ValueKind == JsonValueKind.String ? val.GetString() : null;
             }
             catch (JsonException) { }
         }
@@ -71,10 +71,19 @@ internal sealed class GoogleOAuthSession
     private async Task<JsonDocument> ExchangeAsync(Dictionary<string, string> fields, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint) { Content = new FormUrlEncodedContent(fields) };
-        using var res = await _http.SendAsync(req, ct);
+        using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (res.StatusCode == HttpStatusCode.TooManyRequests) HttpHelpers.Ensure(res, "Google OAuth");
-        if (!res.IsSuccessStatusCode) throw OAuthFailure(res.StatusCode, await res.Content.ReadAsStringAsync(ct));
+        if (!res.IsSuccessStatusCode) throw OAuthFailure(res.StatusCode, await ReadOAuthErrorAsync(res, ct).ConfigureAwait(false));
         return await HttpHelpers.ReadJsonLimitedAsync(res, 128_000, ct);
+    }
+    private static async Task<string> ReadOAuthErrorAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        const int limit = 8192;
+        if (response.Content.Headers.ContentLength is >= limit) return "";
+        await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var buffer = new byte[limit];
+        var count = await input.ReadAtLeastAsync(buffer, buffer.Length, false, ct).ConfigureAwait(false);
+        return count == limit ? "" : Encoding.UTF8.GetString(buffer, 0, count);
     }
     internal async Task InvalidateAsync(string rejectedToken, CancellationToken ct)
     {
@@ -98,7 +107,7 @@ internal sealed class GoogleOAuthSession
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)");
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var res = await _http.SendAsync(req, ct);
+        using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         HttpHelpers.Ensure(res, "Google account verification");
         using var json = await HttpHelpers.ReadJsonLimitedAsync(res, 128_000, ct);
         var email = json.RootElement.GetProperty("user").GetProperty("emailAddress").GetString();

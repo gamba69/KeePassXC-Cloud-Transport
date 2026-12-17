@@ -68,7 +68,11 @@ internal sealed class TransferMeter
     internal void CompleteFromCli(long transferredBytes, bool skipped = false)
     {
         _bytes = Math.Max(0, transferredBytes);
-        if (!skipped) Confirm();
+        if (!skipped)
+        {
+            _total ??= _bytes;
+            Confirm();
+        }
         Emit(skipped ? CloudTransferPhase.Skipped : CloudTransferPhase.Completed);
     }
 

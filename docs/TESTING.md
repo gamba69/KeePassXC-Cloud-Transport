@@ -39,8 +39,8 @@ complete `.nupkg` payload and generated SHA-256 sidecar.
 The release-assets workflow rebuilds and retests at the *exact tagged commit*,
 not at a mutable branch head. The publish-nuget workflow downloads and checks
 the published GitHub Release assets, including GitHub's immutable-release
-attestations. It never rebuilds packages. Live provider tests require separate
-explicit manual acceptance and are not part of CI.
+attestations. It never rebuilds packages. Live provider tests require explicit opt-in
+and are not part of credential-free CI. See [Live acceptance](LIVE_ACCEPTANCE.md).
 
 Release GitHub/NuGet permissions and publishing credentials cannot be fully
 tested from a local build. Before the first publication, follow

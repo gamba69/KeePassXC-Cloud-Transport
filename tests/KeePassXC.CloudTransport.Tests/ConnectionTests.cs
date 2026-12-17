@@ -48,7 +48,7 @@ internal static class ConnectionTests
                 { Headers = { RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(20)) } });
             status = await connection.CheckAsync();
             Check(status.Issue is { Code: "RATE_LIMITED", RetryAfter: not null } && handler.Calls == before + 1, "server Retry-After is not shortened");
-            handler.Next = (_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)207));
+            handler.Next = (request, _) => Task.FromResult(AuditTests.DavCollectionReply(request));
             Check((await connection.CheckAsync()).Availability == CloudAvailability.Available, "connection recovers without rebuilding it");
             var source = Path.Combine(dir, "source");
             await File.WriteAllTextAsync(source, "test");
@@ -72,11 +72,11 @@ internal static class ConnectionTests
                 : new HttpResponseMessage(HttpStatusCode.Forbidden));
             _ = await Failure(() => connection.DownloadManyAsync([new("a.bin", batch1), new("b.bin", batch2)]));
             Check(!File.Exists(batch1) && !File.Exists(batch2), "failed batch publishes no destination");
-            using var otherHandler = new ScriptHandler { Next = (_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)207)) };
+            using var otherHandler = new ScriptHandler { Next = (request, _) => Task.FromResult(AuditTests.DavCollectionReply(request)) };
             await using var other = CloudTransportFactory.Create(options, new CloudTransportServices { Secrets = secrets, HttpHandler = otherHandler }, policy);
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            handler.Next = async (_, token) => { entered.TrySetResult(); await release.Task.WaitAsync(token); return new HttpResponseMessage((HttpStatusCode)207); };
+            handler.Next = async (request, token) => { entered.TrySetResult(); await release.Task.WaitAsync(token); return AuditTests.DavCollectionReply(request); };
             var pending = connection.CheckAsync();
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             using var cancelled = new CancellationTokenSource();

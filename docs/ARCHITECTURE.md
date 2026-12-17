@@ -34,7 +34,7 @@ The host supplies its own OAuth public Desktop client identity, credential targe
 
 ## Proton Drive
 
-Uses the official `filesystem list`, `create-folder`, `download`, `upload` and `trash` CLI commands. No private API is used. CLI installation and update UI remain owned by the consumer. A CLI use lease protects an opened binary from replacement until `Dispose()`; `TryBeginUpdate()` offers a non-blocking update gate. The executable is additionally opened with a Windows no-delete file share during a session. CLI login is initiated by the host, then verified by listing `/my-files`.
+Uses official CLI commands only. The library owns explicit CLI installation, version inspection, rollback, child-process environment and browser login. Participating connections coordinate complete logical operations with an OS-user lock; the existing binary lease additionally blocks Windows binary replacement while a connection is open. The OS keychain session is still shared and external CLI processes need not honor the lock. See [Proton runtime](PROTON_RUNTIME.md).
 
 ## Application integration
 

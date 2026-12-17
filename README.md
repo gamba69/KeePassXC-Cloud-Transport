@@ -27,7 +27,7 @@ Capabilities describe the requested server-side mechanism; real server compatibi
 - .NET 10 SDK to build, plus Windows x64 C++ build tools for NativeAOT.
 - Runtime: .NET 10 host or a self-contained NativeAOT application.
 - Google OAuth Desktop client and host-provided safe credential storage, for Google.
-- Official Proton Drive CLI, installed and authenticated separately, for Proton.
+- Official Proton Drive CLI, managed through the library or an explicitly approved external path; OS-user keychain session for Proton.
 - No Avalonia, KeePassXC or Windows API dependency in the core transport package.
 
 ## Creating a connection
@@ -60,7 +60,7 @@ await transport.UploadAsync("local-backup.bin", "backups/backup.bin",
 
 All paths are **relative to the selected remote prefix**, use `/`, and cannot contain `.` or `..` segments. Each application must select its own remote prefix and credential-store target. `CloudPath` rejects absolute paths, backslashes and other unsafe segments. Never put passwords in `CloudConnectionOptions`.
 
-For Google configure `GoogleClientId`, optional publicly embedded Desktop client secret, and `GoogleRefreshTokenTarget`; pass a host browser launcher. Google refresh tokens are owned by the host's `ICloudSecretStore`. For Proton configure `ProtonCliExecutable` and a host login launcher; a safe non-shell CLI runner is included as a default. A host may inject a different `ICloudCliRunner`.
+For Google configure `GoogleClientId`, optional publicly embedded Desktop client secret, and `GoogleRefreshTokenTarget`; pass a host browser launcher. Google refresh tokens are owned by the host's `ICloudSecretStore`. For Proton use `ProtonCliRuntime` to manage the official executable or configure an approved absolute `ProtonCliExecutable`. Set `ProtonAllowSharedSession = true` only after accepting the single OS-user keychain session. The default CLI runner and browser login are library-owned. See [Proton runtime](docs/PROTON_RUNTIME.md).
 
 ## Managed operations, diagnostics and batching
 
@@ -76,7 +76,7 @@ var report = await transport.DiagnoseAsync(extended: true);
 Console.WriteLine(transport.Metrics);
 ```
 
-Only strong server ETags from S3/R2/WebDAV qualify for content reuse (`transport.IsStrongRevision`). A failed listing is never cached as absence. Writes are never automatically replayed. See [Connection API 2.0](docs/CONNECTION_API.md) for diagnostics, status, cancellation, safety and the explicit limitations of stage 1. Independent Proton session isolation and CLI lifecycle management remain stage 2; do not publish this intermediate version.
+Only strong server ETags from S3/R2/WebDAV qualify for content reuse (`transport.IsStrongRevision`). A failed listing is never cached as absence. Writes are never automatically replayed. See [Connection API 2.0](docs/CONNECTION_API.md) for diagnostics, status, cancellation and safety. Explicit write diagnostics and live-provider acceptance are documented in [Testing](docs/TESTING.md). Do not publish before the final audit and real-provider qualification.
 
 ## Byte-transfer progress
 
@@ -126,10 +126,9 @@ A `null` token means the object was definitively absent at the time of inspectio
 ```bat
 build.bat
 build.bat -NoPause
-build.bat -NoPause -ValidateOnly
 ```
 
-The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.2.0.0.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. The `-SkipAot` developer switch is available for intermediate local experiments; such a build is **not** qualified for release.
+The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.2.0.4.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. All mandatory isolated tests and NativeAOT checks run on every build; `-NoPause` changes only console behavior. See [Audit and qualification](docs/AUDIT_2.0.3.md).
 
 The source package requires **no third-party NuGet dependencies**. GitHub Actions runs the same build on `windows-latest`, and saves an unpublished package for each successful CI run. Neither pushes nor Git tags publish a release automatically. See [Releasing](docs/RELEASING.md) for the separate manual GitHub Release and NuGet.org Trusted Publishing workflows (no stored NuGet API key).
 

@@ -1,10 +1,15 @@
 # KeePassXC Cloud Transport full Windows build: audit -> restore -> build -> tests -> NativeAOT -> NuGet pack.
-param([switch]$NoPause, [switch]$ValidateOnly, [switch]$SkipAot)
+[CmdletBinding()]
+param([switch]$NoPause)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
+    # Remove old release outputs before any compilation or tests can fail.
+    foreach ($output in @('dist','publish/aot-smoke')) {
+        if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force -Recurse }
+    }
     function Run([string]$Name, [string]$Executable, [string[]]$Arguments) {
         Write-Host "[STEP] $Name" -ForegroundColor Cyan
         & $Executable @Arguments
@@ -82,22 +87,15 @@ try {
         }
     }
     Write-Host '[PASS] SourceAudit / no host application API coupling'
-    if ($ValidateOnly) { Write-Host '[SUMMARY] Source validation passed'; exit 0 }
     Run 'Restore library' 'dotnet' @('restore','src/KeePassXC.CloudTransport/KeePassXC.CloudTransport.csproj','--nologo')
     Run 'Restore tests' 'dotnet' @('restore','tests/KeePassXC.CloudTransport.Tests/KeePassXC.CloudTransport.Tests.csproj','--nologo')
     Run 'Build library' 'dotnet' @('build','src/KeePassXC.CloudTransport/KeePassXC.CloudTransport.csproj','-c','Release','--no-restore','--nologo')
     Run 'Build tests' 'dotnet' @('build','tests/KeePassXC.CloudTransport.Tests/KeePassXC.CloudTransport.Tests.csproj','-c','Release','--no-restore','--nologo')
     Run 'Run named regression tests' 'dotnet' @('run','--project','tests/KeePassXC.CloudTransport.Tests/KeePassXC.CloudTransport.Tests.csproj','-c','Release','--no-build','--no-restore')
-    if (-not $SkipAot) {
-        Run 'NativeAOT Windows smoke' 'dotnet' @('publish','examples/KeePassXC.CloudTransport.Example/KeePassXC.CloudTransport.Example.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishAot=true','-o','publish/aot-smoke','--nologo')
-        $exe = Join-Path $root 'publish/aot-smoke/KeePassXC.CloudTransport.Example.exe'
-        if (-not (Test-Path $exe)) { throw 'NativeAOT executable missing' }
-        Run 'Execute NativeAOT smoke' $exe @()
-    } else { Write-Host '[SKIP] NativeAOT smoke / local developer override' }
-    # Never package or upload a stale nupkg from a previous build/version.
-    if (Test-Path -LiteralPath 'dist') {
-        Remove-Item -LiteralPath 'dist' -Force -Recurse
-    }
+    Run 'NativeAOT Windows smoke' 'dotnet' @('publish','examples/KeePassXC.CloudTransport.Example/KeePassXC.CloudTransport.Example.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishAot=true','-o','publish/aot-smoke','--nologo')
+    $exe = Join-Path $root 'publish/aot-smoke/KeePassXC.CloudTransport.Example.exe'
+    if (-not (Test-Path $exe)) { throw 'NativeAOT executable missing' }
+    Run 'Execute NativeAOT smoke' $exe @()
     New-Item -ItemType Directory -Force 'dist' | Out-Null
     Run 'Build NuGet package' 'dotnet' @('pack','src/KeePassXC.CloudTransport/KeePassXC.CloudTransport.csproj','-c','Release','--no-build','--no-restore','-o','dist','--nologo')
     $artifact = Join-Path $root ("dist/KeePassXC.CloudTransport.$version.nupkg")

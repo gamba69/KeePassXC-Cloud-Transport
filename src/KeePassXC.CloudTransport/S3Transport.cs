@@ -74,44 +74,57 @@ internal sealed class S3Transport : ICloudTransport, IConditionalCloudTransport
     private async Task<HttpRequestMessage> SignAsync(HttpMethod method, Uri url, string? source, CancellationToken ct,
         string? ifMatch = null, bool ifNoneMatch = false, TransferMeter? meter = null)
     {
-        var contentHash = Hex(SHA256.HashData(Array.Empty<byte>()));
-        if (source is not null)
-        {
-            await using var hashInput = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
-            contentHash = Hex(await SHA256.HashDataAsync(hashInput, ct));
-        }
-        var stamp = DateTimeOffset.UtcNow;
-        var date = stamp.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
-        var amzDate = stamp.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
         var req = new HttpRequestMessage(method, url);
-        req.Headers.TryAddWithoutValidation("x-amz-date", amzDate);
-        req.Headers.TryAddWithoutValidation("x-amz-content-sha256", contentHash);
-        if (ifNoneMatch) req.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
-        if (ifMatch is not null)
+        FileStream? sourceStream = null;
+        try
         {
-            if (!EntityTagHeaderValue.TryParse(ifMatch, out var etag) || etag.IsWeak || etag == EntityTagHeaderValue.Any)
-                throw new CloudSafetyException("Invalid S3 revision token");
-            req.Headers.IfMatch.Add(etag);
+            var contentHash = Hex(SHA256.HashData(Array.Empty<byte>()));
+            if (source is not null)
+            {
+                sourceStream = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+                contentHash = Hex(await SHA256.HashDataAsync(sourceStream, ct).ConfigureAwait(false));
+                sourceStream.Position = 0;
+            }
+            var stamp = DateTimeOffset.UtcNow;
+            var date = stamp.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            var amzDate = stamp.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+            req.Headers.TryAddWithoutValidation("x-amz-date", amzDate);
+            req.Headers.TryAddWithoutValidation("x-amz-content-sha256", contentHash);
+            if (ifNoneMatch) req.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
+            if (ifMatch is not null)
+            {
+                if (!EntityTagHeaderValue.TryParse(ifMatch, out var etag) || etag.IsWeak || etag == EntityTagHeaderValue.Any)
+                    throw new CloudSafetyException("Invalid S3 revision token");
+                req.Headers.IfMatch.Add(etag);
+            }
+            var signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+            // URI already uses RFC3986 escaping. The canonical query must be sorted by encoded key/value.
+            var canonical = method.Method + "\n" + url.AbsolutePath + "\n" + url.Query.TrimStart('?') + "\n" +
+                "host:" + url.Authority.ToLowerInvariant() + "\n" +
+                "x-amz-content-sha256:" + contentHash + "\n" +
+                "x-amz-date:" + amzDate + "\n\n" + signedHeaders + "\n" + contentHash;
+            var scope = date + "/" + _region + "/s3/aws4_request";
+            var stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + Hex(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+            var signature = Hex(Hmac(DeriveKey(_secret, date, _region), stringToSign));
+            // Use the typed Authorization header. TryAddWithoutValidation can store a raw
+            // value that is not reliably exposed through HttpRequestHeaders.Authorization.
+            // Both real HTTP handlers and diagnostic/test handlers must see SigV4.
+            req.Headers.Authorization = new AuthenticationHeaderValue("AWS4-HMAC-SHA256",
+                "Credential=" + _keyId + "/" + scope +
+                ", SignedHeaders=" + signedHeaders + ", Signature=" + signature);
+            if (sourceStream is not null)
+            {
+                req.Content = new StreamContent(meter is null ? sourceStream : new MeteredReadStream(sourceStream, meter));
+                sourceStream = null; // Ownership transferred to the request content.
+            }
+            return req;
         }
-        var signedHeaders = "host;x-amz-content-sha256;x-amz-date";
-        // URI already uses RFC3986 escaping. The canonical query must be sorted by encoded key/value.
-        var canonical = method.Method + "\n" + url.AbsolutePath + "\n" + url.Query.TrimStart('?') + "\n" +
-            "host:" + url.Authority.ToLowerInvariant() + "\n" +
-            "x-amz-content-sha256:" + contentHash + "\n" +
-            "x-amz-date:" + amzDate + "\n\n" + signedHeaders + "\n" + contentHash;
-        var scope = date + "/" + _region + "/s3/aws4_request";
-        var stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + Hex(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
-        var signature = Hex(Hmac(DeriveKey(_secret, date, _region), stringToSign));
-        // Use the typed Authorization header. TryAddWithoutValidation can store a raw
-        // value that is not reliably exposed through HttpRequestHeaders.Authorization.
-        // Both real HTTP handlers and diagnostic/test handlers must see SigV4.
-        req.Headers.Authorization = new AuthenticationHeaderValue("AWS4-HMAC-SHA256",
-            "Credential=" + _keyId + "/" + scope +
-            ", SignedHeaders=" + signedHeaders + ", Signature=" + signature);
-        if (source is not null) req.Content = meter is null
-            ? new StreamContent(new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
-            : HttpHelpers.UploadContent(source, meter);
-        return req;
+        catch
+        {
+            req.Dispose();
+            throw;
+        }
+        finally { sourceStream?.Dispose(); }
     }
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, Uri url, string? source, CancellationToken ct,
         string? ifMatch = null, bool ifNoneMatch = false, TransferMeter? meter = null)
@@ -155,7 +168,7 @@ internal sealed class S3Transport : ICloudTransport, IConditionalCloudTransport
         if (res.StatusCode == HttpStatusCode.NotFound) return null;
         HttpHelpers.Ensure(res, "S3 HEAD");
         var etag = res.Headers.ETag;
-        if (etag is null || etag.IsWeak) throw new CloudSafetyException("S3 server did not provide a strong ETag");
+        if (etag is null || etag.IsWeak || etag == EntityTagHeaderValue.Any) throw new CloudSafetyException("S3 server did not provide a strong ETag");
         return etag.ToString();
     }
     public async Task UploadConditionalAsync(string source, string path, string? observedRevision, CancellationToken ct)
@@ -178,9 +191,13 @@ internal sealed class S3Transport : ICloudTransport, IConditionalCloudTransport
         var key = Key(directory, true);
         var prefix = key.Length == 0 ? "" : key + "/";
         var result = new List<CloudObjectInfo>();
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+        var keys = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
+        var pages = 0;
         do
         {
+            if (++pages > 1000) throw new CloudSafetyException("S3 pagination limit exceeded");
             var query = new List<KeyValuePair<string, string>> { new("list-type", "2"), new("prefix", prefix), new("delimiter", "/"), new("max-keys", "1000") };
             if (cursor is not null) query.Add(new("continuation-token", cursor));
             using var res = await SendAsync(HttpMethod.Get, BucketUrl(Query(query)), null, ct);
@@ -191,6 +208,8 @@ internal sealed class S3Transport : ICloudTransport, IConditionalCloudTransport
             var document = await XDocument.LoadAsync(reader, LoadOptions.None, ct);
             var root = document.Root ?? throw new CloudSafetyException("Empty S3 listing");
             var ns = root.Name.Namespace;
+            if (root.Name.LocalName != "ListBucketResult" || (ns.NamespaceName.Length != 0 && ns.NamespaceName != "http://s3.amazonaws.com/doc/2006-03-01/"))
+                throw new CloudSafetyException("Unexpected S3 inventory document");
             foreach (var element in root.Elements(ns + "Contents"))
             {
                 var remote = element.Element(ns + "Key")?.Value ?? throw new CloudSafetyException("S3 object missing key");
@@ -198,14 +217,19 @@ internal sealed class S3Transport : ICloudTransport, IConditionalCloudTransport
                     remote[prefix.Length..].Contains('/')) throw new CloudSafetyException("S3 listing escaped requested prefix");
                 var local = remote[(_prefix.Length == 0 ? 0 : _prefix.Length + 1)..];
                 _ = CloudPath.Normalize(local);
+                if (!keys.Add(local)) throw new CloudSafetyException("Duplicate S3 inventory object");
                 DateTimeOffset.TryParse(element.Element(ns + "LastModified")?.Value, CultureInfo.InvariantCulture,
                     DateTimeStyles.AssumeUniversal, out var modified);
                 var size = long.TryParse(element.Element(ns + "Size")?.Value, out var bytes) ? bytes : (long?)null;
                 result.Add(new CloudObjectInfo(local, modified, size, element.Element(ns + "ETag")?.Value));
             }
-            var truncated = root.Element(ns + "IsTruncated")?.Value == "true";
+            var flags = root.Elements(ns + "IsTruncated").ToArray();
+            if (flags.Length != 1 || flags[0].Value is not ("true" or "false"))
+                throw new CloudSafetyException("S3 inventory is missing a valid truncation indicator");
+            var truncated = flags[0].Value == "true";
             cursor = truncated ? root.Element(ns + "NextContinuationToken")?.Value : null;
-            if (truncated && string.IsNullOrWhiteSpace(cursor)) throw new CloudSafetyException("S3 listing truncated without continuation token");
+            if (truncated && (string.IsNullOrWhiteSpace(cursor) || !tokens.Add(cursor)))
+                throw new CloudSafetyException("S3 listing truncated without a new continuation token");
             if (result.Count > 100_000) throw new CloudSafetyException("S3 listing exceeds object limit");
         } while (cursor is not null);
         return result;

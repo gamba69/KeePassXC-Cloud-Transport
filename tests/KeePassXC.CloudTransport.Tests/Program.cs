@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using KeePassXC.CloudTransport;
 
+if (args.Length > 0 && args[0] == "--runtime-fixture") return await ProtonRuntimeTests.RunFixtureAsync(args);
 var failures = 0;
 var count = 0;
 async Task Run(string name, Func<Task> action)
@@ -25,6 +26,8 @@ await Run("Google / custom OAuth callback pages", GoogleOAuthCallbackPageTests.R
 await Run("transfers / byte progress, conditional writes, errors", TransferProgressTests.RunAsync);
 await Run("read scopes / native batches, refresh, metrics, all providers", ReadScopeTests.RunAsync);
 await Run("managed connection / diagnostics, retry, cancellation, staging and isolation", ConnectionTests.RunAsync);
+await Run("Proton runtime / environment, lock, diagnostics, digest and write probe", ProtonRuntimeTests.RunAsync);
+await Run("audit / malformed inventories, full downloads, revisions and isolation", AuditTests.RunAsync);
 var temp = Path.Combine(Path.GetTempPath(), "cloudtransport-test-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(temp);
 try
@@ -49,6 +52,8 @@ try
     }));
     var davHandler = new StubHandler(req =>
     {
+        if (req.Method.Method == "PROPFIND" && req.Headers.TryGetValues("Depth", out var depths) && depths.Contains("0"))
+            return AuditTests.DavCollectionReply(req);
         if (req.Method.Method == "PROPFIND") return new HttpResponseMessage((HttpStatusCode)207)
         { Content = new StringContent("""
           <?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/base/items/file.json</d:href><d:propstat><d:prop><d:getetag>"rev1"</d:getetag><d:getcontentlength>12</d:getcontentlength><d:getlastmodified>Mon, 17 Nov 2025 12:00:00 GMT</d:getlastmodified></d:prop></d:propstat></d:response></d:multistatus>

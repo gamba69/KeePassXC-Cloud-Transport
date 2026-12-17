@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace KeePassXC.CloudTransport;
 
 /// <summary>Official Proton Drive CLI transport, derived from KeePassXC Cloud Sync 8.2.4 command contracts.</summary>
-internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuthentication
+internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuthentication, ICloudRootProbe
 {
     private const string Root = "/my-files";
     private readonly string _executable, _prefix;
@@ -22,14 +22,14 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
 
     public ProtonDriveTransport(CloudConnectionOptions options, CloudTransportServices services)
     {
-        if (string.IsNullOrWhiteSpace(options.ProtonCliExecutable))
-            throw new CloudTransportException("PROTON_CLI_MISSING", CloudFailureKind.Configuration, "Official Proton CLI path is not configured");
-        _executable = System.IO.Path.GetFullPath(options.ProtonCliExecutable);
+        _executable = string.IsNullOrWhiteSpace(options.ProtonCliExecutable) ? ProtonCliRuntime.ManagedExecutable : options.ProtonCliExecutable;
+        if (!System.IO.Path.IsPathFullyQualified(_executable))
+            throw new CloudTransportException("CONFIGURATION", CloudFailureKind.Configuration, "An absolute Proton CLI path is required");
         if (!File.Exists(_executable))
             throw new CloudTransportException("PROTON_CLI_MISSING", CloudFailureKind.Configuration, "Official Proton CLI executable not found");
         _prefix = CloudPath.Normalize(options.RemotePrefix, true);
         _timeout = options.Timeout;
-        _runner = services.Cli ?? new ProcessCloudCliRunner();
+        _runner = services.Cli ?? new ProcessCloudCliRunner(options.ProtonDataDirectory ?? ProtonCliRuntime.DataDirectoryFor(_prefix));
         _login = services.ProtonLogin;
         _events = services.Events;
         _progress = services.TransferProgress;
@@ -46,7 +46,23 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
     private string PathFor(string path, bool allowEmpty = false)
     {
         var combined = CloudPath.Combine(_prefix, path, allowEmpty);
+        // Official CLI expands globs. A transport must never interpret a literal object name as a pattern.
+        if (combined.IndexOfAny(['*', '[', ']', '{', '}']) >= 0)
+            throw new CloudSafetyException("Proton path contains CLI wildcard characters");
         return combined.Length == 0 ? Root : Root + "/" + combined;
+    }
+    private static void ValidateLocalName(string name)
+    {
+        if (name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0 || name.EndsWith('.') || name.EndsWith(' '))
+            throw new CloudSafetyException("Proton object cannot be staged as a safe local file");
+        if (OperatingSystem.IsWindows())
+        {
+            var stem = name.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
+            if (stem is "CON" or "PRN" or "AUX" or "NUL" ||
+                (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal)) &&
+                 (stem[3] is >= '0' and <= '9' or '¹' or '²' or '³')))
+                throw new CloudSafetyException("Proton object uses a reserved local device name");
+        }
     }
     private async Task<string> RunAsync(CancellationToken ct, params string[] args)
     {
@@ -79,12 +95,17 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
         if (document.RootElement.ValueKind != JsonValueKind.Array)
             throw new CloudSafetyException("Proton CLI returned unexpected listing format");
         var nodes = new List<Node>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in document.RootElement.EnumerateArray())
         {
             var name = NameOf(item);
             if (string.IsNullOrWhiteSpace(name)) throw new CloudSafetyException("Unreadable Proton remote name");
             _ = CloudPath.Normalize(name);
+            if (name.Contains('/') || !names.Add(name))
+                throw new CloudSafetyException("Proton inventory contains an invalid or ambiguous name");
             var type = item.GetProperty("type").GetString() ?? "";
+            if (type is not ("file" or "folder"))
+                throw new CloudSafetyException("Proton inventory contains an unknown object type");
             DateTimeOffset.TryParse(item.TryGetProperty("modificationTime", out var modified) ? modified.GetString() : null,
                 CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time);
             nodes.Add(new Node(name, type, time));
@@ -109,6 +130,8 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
         }
         return true;
     }
+    Task<bool> ICloudRootProbe.RootExistsAsync(CancellationToken ct)
+        => ExistsAsync(PathFor("", true), true, ct);
     public async Task<bool> CheckConnectionAsync(CancellationToken ct)
     {
         try { _ = await ListFolderAsync(Root, ct); return true; }
@@ -116,10 +139,17 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
     }
     public async Task<bool> LoginAsync(CancellationToken ct)
     {
-        if (_login is null) throw new CloudTransportException("CONFIGURATION", CloudFailureKind.Configuration,
-            "Proton login launcher is not configured");
-        if (!await _login.StartLoginAsync(_executable, ct)) return false;
-        // Login can finish in an external browser after the launcher process returns.
+        if (_login is null)
+        {
+            // The official CLI opens the browser and waits for sign-in completion.
+            // Never emit its sign-in URL or raw output. The logical deadline bounds this call.
+            var started = _metrics?.BeginCli();
+            try { _ = await _runner.RunAsync(_executable, TimeSpan.FromMinutes(5), ct, "auth", "login").ConfigureAwait(false); }
+            finally { if (started is long tick) _metrics!.EndCli(tick); }
+            return await CheckConnectionAsync(ct).ConfigureAwait(false);
+        }
+        if (!await _login.StartLoginAsync(_executable, ct).ConfigureAwait(false)) return false;
+        // Legacy host launcher may return before the browser sign-in finishes.
         // Only a successful official read-only CLI listing confirms authentication.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
@@ -149,6 +179,7 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
     {
         _events?.Invoke(new("Download", "Proton Drive download started"));
         var remote = PathFor(path);
+        ValidateLocalName(CloudPath.Normalize(path).Split('/')[^1]);
         if (!await ExistsAsync(remote, false, ct)) return false;
         var folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cloudtransport-proton-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
@@ -164,8 +195,10 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
                 !result.TryGetProperty("transferredItems", out var count) || count.GetInt32() != 1)
                 throw new CloudSafetyException("Proton CLI did not confirm download");
             var actual = System.IO.Path.Combine(folder, CloudPath.Normalize(path).Split('/')[^1]);
-            if (!File.Exists(actual)) throw new CloudSafetyException("Proton CLI did not produce downloaded file");
+            if (!File.Exists(actual) || (File.GetAttributes(actual) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new CloudSafetyException("Proton CLI did not produce a regular downloaded file");
             var length = new FileInfo(actual).Length;
+            ct.ThrowIfCancellationRequested();
             File.Move(actual, destination); // Move only completed temporary file.
             meter.CompleteFromCli(length);
             _events?.Invoke(new("Download", "Proton Drive download finished"));
@@ -180,6 +213,7 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
         var slash = full.LastIndexOf('/');
         var parent = full[..slash];
         var filename = full[(slash + 1)..];
+        ValidateLocalName(filename);
         var relative = CloudPath.Normalize(path);
         var parentRelative = relative.Contains('/') ? relative[..relative.LastIndexOf('/')] : "";
         await EnsureDirectoryAsync(parentRelative, ct);
@@ -199,12 +233,11 @@ internal sealed partial class ProtonDriveTransport : ICloudTransport, ICloudAuth
             var root = report.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
                 !root.TryGetProperty("failedItems", out var failed) || failed.GetInt32() != 0 ||
-                !root.TryGetProperty("transferredItems", out var transferred) ||
-                (mode == CloudWriteMode.CreateNew && transferred.GetInt32() != 1))
+                !root.TryGetProperty("transferredItems", out var transferred) || transferred.GetInt32() != 1)
                 throw new CloudSafetyException("Proton transfer was not confirmed");
             var sentBytes = root.TryGetProperty("transferredBytes", out var sent) && sent.TryGetInt64(out var amount)
-                ? amount : (transferred.GetInt32() == 1 ? new FileInfo(staged).Length : 0L);
-            meter.CompleteFromCli(sentBytes, skipped: transferred.GetInt32() == 0);
+                ? amount : new FileInfo(staged).Length;
+            meter.CompleteFromCli(sentBytes);
             _events?.Invoke(new("Upload", "Proton Drive upload finished"));
         }
         finally { try { Directory.Delete(temp, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }

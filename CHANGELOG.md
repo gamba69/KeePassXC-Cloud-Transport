@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.0.4] - 2026-12-17
+
+- Fix CS0103 in the Proton CLI environment filter by using the lambda parameter instead of the enclosing foreach variable. Preserve the environment allowlist and mandatory audit tests.
+
+## [2.0.3] - 2026-12-17
+
+- Harden incomplete and malformed provider inventories, pagination, regular-file boundaries, strong revisions and complete HTTP download semantics.
+- Bound OAuth error reads and retain a single open S3 upload source across signing and transfer. Do not mark purely local operations as successful cloud probes.
+- Restrict Proton child environment to OS/runtime settings and explicit CLI settings; improve process failure and final progress handling.
+- Remove reduced build modes; every normal build runs all mandatory isolated checks, NativeAOT and package verification. Add audit regression tests and qualification notes.
+
+## [2.0.2] - 2026-12-17
+
+- Fix CS4007 in write diagnostics by awaiting the readback before constructing a span for the payload comparison. Retain the length and content checks before deleting the probe.
+- Fix CS1739 in Proton log reading by passing the optional end-of-stream behavior positionally to Stream.ReadAtLeast. Retain non-throwing short-read handling.
+- Build-fix release only. The comprehensive library audit moves to 2.0.3; publication remains subject to CI and live-provider qualification.
+
+## [2.0.1] - 2026-12-17
+
+- Add explicit Proton CLI lifecycle management with an OS-user managed location, version/update inspection, SHA-512-approved installation and rollback, and cooperative cross-process exclusion.
+- Isolate CLI child working data, cache and logs, force OS keychain storage, require explicit shared-session acknowledgement and manage browser login inside the default runner. Independent Proton identities are not supported by the official CLI keychain contract.
+- Classify known CLI/network errors using bounded stderr and newly appended logs without exposing raw secrets. Harden literal paths, process cancellation and transfer confirmation.
+- Add opt-in write/readback/delete diagnostics and a credential-configured live-provider acceptance command. Retain read-only diagnostics by default and never blindly replay ambiguous writes.
+- Add deterministic runtime, digest, lock, error and write-diagnostic regression tests. Full security and contract audit remains 2.0.2; real provider and official CLI qualification remain mandatory before publication.
+
 ## [2.0.0] - 2026-12-17
 
 - Introduce a provider-neutral, asynchronously disposable connection API with private provider implementations, per-connection execution state, serialized queues, operation deadlines and read-only retry policies.

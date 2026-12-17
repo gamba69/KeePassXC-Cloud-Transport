@@ -72,9 +72,8 @@ internal sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransp
         try
         {
             using var r = await PropFindAsync("", 0, ct);
-            HttpHelpers.Ensure(r, "WebDAV probe");
-            if (r.StatusCode != (HttpStatusCode)207)
-                throw new CloudSafetyException("WebDAV server did not return multistatus");
+            if (r.StatusCode == HttpStatusCode.NotFound) throw new CloudOperationException(CloudIssues.RootMissing());
+            _ = await ReadResourcePropertiesAsync(r, Url("", true), true, ct).ConfigureAwait(false);
             return true;
         }
         catch (CloudTransportException e) when (e.Kind == CloudFailureKind.Authentication) { return false; }
@@ -120,7 +119,7 @@ internal sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransp
         if (res.StatusCode == HttpStatusCode.NotFound) return null;
         HttpHelpers.Ensure(res, "WebDAV HEAD");
         var tag = res.Headers.ETag;
-        if (tag is null || tag.IsWeak)
+        if (tag is null || tag.IsWeak || tag == EntityTagHeaderValue.Any)
             throw new CloudSafetyException("WebDAV server did not provide a strong ETag");
         return tag.ToString();
     }
@@ -158,9 +157,7 @@ internal sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransp
                 probe.Headers.TryAddWithoutValidation("Depth", "0");
                 probe.Content = new StringContent("<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>", Encoding.UTF8, "application/xml");
                 using var checkedResponse = await _http.SendAsync(probe, ct);
-                HttpHelpers.Ensure(checkedResponse, "WebDAV MKCOL existing directory");
-                if (checkedResponse.StatusCode != (HttpStatusCode)207)
-                    throw new CloudSafetyException("WebDAV existing directory cannot be verified");
+                _ = await ReadResourcePropertiesAsync(checkedResponse, probe.RequestUri!, true, ct).ConfigureAwait(false);
                 continue;
             }
             HttpHelpers.Ensure(res, "WebDAV MKCOL");
@@ -178,12 +175,14 @@ internal sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransp
             XmlResolver = null, MaxCharactersInDocument = 8_000_000 };
         using var reader = XmlReader.Create(stream, settings);
         var xml = await XDocument.LoadAsync(reader, LoadOptions.None, ct);
+        if (xml.Root is not { } root || root.Name != Dav + "multistatus" || !root.Elements(Dav + "response").Any())
+            throw new CloudSafetyException("WebDAV inventory is not a valid multistatus response");
         var requested = Url(directory, true);
         var parent = new Uri(requested.AbsoluteUri.TrimEnd('/') + "/");
         var canonicalParent = Uri.UnescapeDataString(parent.AbsolutePath).TrimEnd('/');
         var prefix = canonicalParent + "/";
         var result = new List<CloudObjectInfo>();
-        foreach (var node in xml.Descendants(Dav + "response"))
+        foreach (var node in root.Elements(Dav + "response"))
         {
             var href = node.Element(Dav + "href")?.Value;
             if (string.IsNullOrWhiteSpace(href)) throw new CloudSafetyException("WebDAV response has no href");
@@ -240,11 +239,49 @@ internal sealed class WebDavTransport : ICloudTransport, IConditionalCloudTransp
         if (!succeeded) throw new CloudSafetyException("WebDAV object metadata was not verified");
         return result;
     }
+    private static string ResourcePath(Uri uri, bool collection)
+    {
+        var path = Uri.UnescapeDataString(uri.AbsolutePath);
+        return collection ? path.TrimEnd('/') : path;
+    }
+    private static async Task<XElement> ReadResourcePropertiesAsync(HttpResponseMessage probe, Uri requested,
+        bool collection, CancellationToken ct)
+    {
+        HttpHelpers.Ensure(probe, "WebDAV resource probe");
+        if (probe.StatusCode != (HttpStatusCode)207)
+            throw new CloudSafetyException("WebDAV resource probe did not return multistatus");
+        await using var stream = await probe.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings { Async = true, DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null, MaxCharactersInDocument = 1_000_000 });
+        var xml = await XDocument.LoadAsync(reader, LoadOptions.None, ct).ConfigureAwait(false);
+        if (xml.Root is not { } root || root.Name != Dav + "multistatus")
+            throw new CloudSafetyException("WebDAV resource probe returned an invalid document");
+        var responses = root.Elements(Dav + "response").ToArray();
+        if (responses.Length != 1 || responses[0].Element(Dav + "href")?.Value is not { Length: > 0 } href ||
+            !Uri.TryCreate(requested, href, out var actual) || actual.Scheme != requested.Scheme ||
+            actual.Authority != requested.Authority || actual.UserInfo.Length != 0 || actual.Query.Length != 0 || actual.Fragment.Length != 0 ||
+            !string.Equals(ResourcePath(actual, collection), ResourcePath(requested, collection), StringComparison.Ordinal))
+            throw new CloudSafetyException("WebDAV resource probe did not identify the exact requested object");
+        var props = SuccessfulProperties(responses[0]);
+        if (props.Element(Dav + "resourcetype") is not { } type ||
+            (collection ? type.Element(Dav + "collection") is null : type.HasElements || !string.IsNullOrWhiteSpace(type.Value)))
+            throw new CloudSafetyException("WebDAV resource type does not match the requested operation");
+        return props;
+    }
     public async Task DeleteAsync(string path, CancellationToken ct)
     {
+        // DELETE on a DAV collection can recursively remove its children. Verify the exact
+        // resource type first and request a conditional delete when a strong ETag is available.
+        var requested = Url(path);
+        using var probe = await PropFindAsync(path, 0, ct).ConfigureAwait(false);
+        var props = await ReadResourcePropertiesAsync(probe, requested, false, ct).ConfigureAwait(false);
         using var req = Request(HttpMethod.Delete, path);
+        if (EntityTagHeaderValue.TryParse(props.Element(Dav + "getetag")?.Value, out var etag) && !etag.IsWeak && etag != EntityTagHeaderValue.Any)
+            req.Headers.IfMatch.Add(etag);
         using var res = await _http.SendAsync(req, ct);
         HttpHelpers.Ensure(res, "WebDAV DELETE");
+        if (res.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.NoContent))
+            throw new CloudSafetyException("WebDAV did not confirm a completed single-file deletion");
     }
     public void Dispose() => _http.Dispose();
 }

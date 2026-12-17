@@ -58,7 +58,7 @@ public sealed class CloudConnection : IAsyncDisposable
         {
             "AUTH_REQUIRED" => CloudAuthenticationState.AuthenticationRequired,
             "ACCESS_DENIED" => CloudAuthenticationState.AccessDenied,
-            "CONFIGURATION" or "CLI_MISSING" => CloudAuthenticationState.NotConfigured,
+            "CONFIGURATION" or "CLI_MISSING" or "CLI_INCOMPATIBLE" or "PROTON_SHARED_SESSION" or "REMOTE_ROOT_MISSING" => CloudAuthenticationState.NotConfigured,
             _ => CloudAuthenticationState.Unknown
         };
         var availability = code switch
@@ -88,6 +88,7 @@ public sealed class CloudConnection : IAsyncDisposable
         var token = deadline.Token;
         var acquired = false;
         var dispatched = false;
+        FileStream? protonSession = null;
         var attempt = 0;
         long? executionStart = null;
         Report(id, operation, CloudOperationPhase.Queued, attempt, start);
@@ -98,6 +99,12 @@ public sealed class CloudConnection : IAsyncDisposable
             Interlocked.Add(ref _queueTicks, Stopwatch.GetElapsedTime(start).Ticks);
             executionStart = Stopwatch.GetTimestamp();
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
+            if (Provider == CloudProvider.ProtonDrive && _services.Cli is null)
+            {
+                if (!_options.ProtonAllowSharedSession)
+                    throw new CloudOperationException(CloudIssues.SharedProtonSession());
+                protonSession = await ProtonCliRuntime.AcquireSessionAsync(token).ConfigureAwait(false);
+            }
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -109,10 +116,14 @@ public sealed class CloudConnection : IAsyncDisposable
                     var transport = GetProvider();
                     token.ThrowIfCancellationRequested();
                     dispatched = true;
+                    var before = _metrics.Snapshot();
                     var result = await work(transport, token).ConfigureAwait(false);
                     // A confirmed successful write is never converted to an ambiguous failure merely
                     // because the cancellation token raced with the provider acknowledgement.
-                    Observe(Available());
+                    // An empty batch or virtual S3 directory operation may do no remote I/O.
+                    var after = _metrics.Snapshot();
+                    if (after.HttpRequests > before.HttpRequests || after.CliInvocations > before.CliInvocations)
+                        Observe(Available());
                     Report(id, operation, CloudOperationPhase.Completed, attempt, start);
                     return result;
                 }
@@ -151,6 +162,7 @@ public sealed class CloudConnection : IAsyncDisposable
         }
         finally
         {
+            protonSession?.Dispose();
             if (executionStart is long tick) Interlocked.Add(ref _executionTicks, Stopwatch.GetElapsedTime(tick).Ticks);
             if (acquired) _gate.Release();
             else Interlocked.Add(ref _queueTicks, Stopwatch.GetElapsedTime(start).Ticks);
@@ -203,6 +215,8 @@ public sealed class CloudConnection : IAsyncDisposable
                 if (extended)
                 {
                     using var scope = new CloudReadScope(p, _readCache, _metrics);
+                    if (p is ICloudRootProbe root && !await root.RootExistsAsync(token).ConfigureAwait(false))
+                        throw new CloudOperationException(CloudIssues.RootMissing());
                     _ = await scope.ListAsync("", token).ConfigureAwait(false);
                     steps.Add(new("REMOTE_ROOT_LIST", CloudDiagnosticState.Passed));
                 }
@@ -218,6 +232,69 @@ public sealed class CloudConnection : IAsyncDisposable
             while (steps.Count < codes.Length) steps.Add(new(codes[steps.Count], CloudDiagnosticState.NotRun));
         }
         return new(ConnectionId, Provider, status, steps.AsReadOnly(), Metrics);
+    }
+
+    /// <summary>Explicit, destructive-to-the-probe-only diagnostic. Use a dedicated test prefix.
+    /// Never performs cleanup of an unverified remote object. The report includes the generated name for manual recovery.</summary>
+    public async Task<CloudWriteDiagnosticReport> DiagnoseWriteAsync(CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(_options.RemotePrefix))
+            throw new CloudSafetyException("Write diagnostics require an explicitly configured nonempty test prefix");
+        var path = "cloudtransport-probe-" + Guid.NewGuid().ToString("N") + ".bin";
+        var steps = new List<CloudDiagnosticStep>();
+        var folder = Path.Combine(Path.GetTempPath(), "cloudtransport-diagnostic-" + Guid.NewGuid().ToString("N"));
+        var source = Path.Combine(folder, "source.bin");
+        var destination = Path.Combine(folder, "download.bin");
+        var payload = System.Security.Cryptography.RandomNumberGenerator.GetBytes(64);
+        var remoteVerified = false;
+        var mutationAttempted = false;
+        var cleanupConfirmed = false;
+        string[] codes = ["CHECK_ABSENCE", "UPLOAD_PROBE", "DOWNLOAD_AND_COMPARE", "DELETE_PROBE", "VERIFY_ABSENCE"];
+        try
+        {
+            Directory.CreateDirectory(folder);
+            await File.WriteAllBytesAsync(source, payload, ct).ConfigureAwait(false);
+            await ExecuteAsync(CloudOperation.WriteDiagnostic, false, true, async (p, token) =>
+            {
+                _metrics.Logical();
+                if (await p.GetInfoAsync(path, token).ConfigureAwait(false) is not null)
+                    throw new CloudSafetyException("Diagnostic object unexpectedly exists");
+                steps.Add(new(codes[0], CloudDiagnosticState.Passed));
+                mutationAttempted = true;
+                if (p is IConditionalCloudTransport conditional && p.Capabilities.ConditionalCreate)
+                    await conditional.UploadConditionalAsync(source, path, null, token).ConfigureAwait(false);
+                else await p.UploadAsync(source, path, CloudWriteMode.CreateNew, token).ConfigureAwait(false);
+                steps.Add(new(codes[1], CloudDiagnosticState.Passed));
+                if (!await p.DownloadAsync(path, destination, token).ConfigureAwait(false) ||
+                    new FileInfo(destination).Length != payload.Length)
+                    throw new CloudSafetyException("Diagnostic readback differs from the uploaded payload");
+                var downloaded = await File.ReadAllBytesAsync(destination, token).ConfigureAwait(false);
+                if (!payload.AsSpan().SequenceEqual(downloaded))
+                    throw new CloudSafetyException("Diagnostic readback differs from the uploaded payload");
+                remoteVerified = true;
+                steps.Add(new(codes[2], CloudDiagnosticState.Passed));
+                await p.DeleteAsync(path, token).ConfigureAwait(false);
+                steps.Add(new(codes[3], CloudDiagnosticState.Passed));
+                if (await p.GetInfoAsync(path, token).ConfigureAwait(false) is not null)
+                    throw new CloudSafetyException("Diagnostic object still exists after deletion");
+                cleanupConfirmed = true;
+                steps.Add(new(codes[4], CloudDiagnosticState.Passed));
+                return true;
+            }, ct).ConfigureAwait(false);
+            return new(ConnectionId, Provider, path, steps.AsReadOnly(), true, false, null, true);
+        }
+        catch (CloudOperationException e)
+        {
+            if (steps.Count < codes.Length) steps.Add(new(codes[steps.Count], CloudDiagnosticState.Failed, e.Issue));
+            while (steps.Count < codes.Length) steps.Add(new(codes[steps.Count], CloudDiagnosticState.NotRun));
+            // On any uncertain outcome, report the probe name. Never blindly retry deletion or upload.
+            return new(ConnectionId, Provider, path, steps.AsReadOnly(), cleanupConfirmed,
+                mutationAttempted && !cleanupConfirmed, e.Issue, remoteVerified);
+        }
+        finally
+        {
+            try { Directory.Delete(folder, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
     }
 
     private Task<T> ReadAsync<T>(CloudOperation operation, Func<ICloudTransport, CancellationToken, Task<T>> action, CancellationToken ct)

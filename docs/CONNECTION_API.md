@@ -35,7 +35,7 @@ if (connection.Capabilities.AtomicServerCompareAndSwap)
 Credential-based providers require the host to update its credential store and reopen the
 connection after changing credentials. Google OAuth continues to own the loopback listener,
 PKCE, expected-account verification and token refresh. The host supplies a browser launcher.
-The existing Proton CLI login launcher remains a host integration point in stage 1.
+For Proton the default runner owns browser login; see [Proton runtime](PROTON_RUNTIME.md).
 
 ## Execution and isolation
 
@@ -62,9 +62,11 @@ The existing Proton CLI login launcher remains a host integration point in stage
 - Google and Proton `CreateNew` is still not atomic CAS. The capability flags describe the
   server mechanism, not a certification of the chosen endpoint.
 - S3, R2, WebDAV and Google authentication isolation depends on distinct host credential targets.
-  Proton still uses the official CLI's OS-user session; independent account isolation is **not**
-  promised. `SupportsIndependentAuthenticationProfiles` is false for Proton. Do not configure
-  multiple independent Proton identities until the CLI profile/identity work is qualified.
+  Proton uses the official CLI's OS-user keychain; independent account isolation is **not**
+  supported. `SupportsIndependentAuthenticationProfiles` is false for Proton. The default
+  runner requires explicit `ProtonAllowSharedSession` acknowledgement; participating
+  connections serialize logical operations using an OS-user lock. Use distinct private data
+  directories when appropriate. Never configure multiple independent Proton identities.
 
 ## Diagnostics and events
 
@@ -90,10 +92,18 @@ reports logical operations, attempts, retries, failures, cancellation and queue/
 elapsed time. Counters are not a count of internal cloud-server requests. The facade owns
 its own counters rather than reusing an externally supplied metrics instance.
 
+## Explicit write diagnostic
+
+`DiagnoseWriteAsync(ct)` requires a nonempty dedicated test prefix and uses a randomly
+named test object with random content. It checks absence, uploads, reads back and compares,
+deletes only after verification, and checks absence again. The report contains each step,
+`PayloadVerified`, `CleanupConfirmed`, `CleanupMayBeRequired` and the generated `ProbePath`.
+A failed or ambiguous mutation is not replayed. Inspect the generated object if cleanup is
+unconfirmed. The ordinary diagnostic remains read-only. Never use a production prefix.
+
 ## Qualification
 
-The first 2.x stage leaves CLI installation/update, OS-user session isolation, detailed
-Proton log analysis and the real-provider acceptance harness to stage 2. The read-only
-report does not perform write/delete probes. Existing isolated provider/CLI tests and new
-connection-level regression tests run from the existing Windows build and CI entry point.
+Version 2.0.1 adds the CLI runtime and a [live acceptance harness](LIVE_ACCEPTANCE.md).
+Version 2.0.3 addresses static audit findings; see [Audit and qualification](AUDIT_2.0.3.md).
+Full build and real-provider qualification remain release gates.
 A successful simulation does not establish real-provider authentication or CAS semantics.

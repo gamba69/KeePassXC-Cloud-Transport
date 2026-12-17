@@ -64,6 +64,9 @@ internal static class HttpHelpers
     internal static async Task DownloadToNewFileAsync(HttpResponseMessage response, string destination,
         CancellationToken ct, TransferMeter? meter = null)
     {
+        // A 206/204 response is not a complete representation of the requested object.
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentRange is not null)
+            throw new CloudSafetyException("HTTP download did not return a complete object");
         meter?.Begin(response.Content.Headers.ContentLength);
         await using var input = await response.Content.ReadAsStreamAsync(ct);
         await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);

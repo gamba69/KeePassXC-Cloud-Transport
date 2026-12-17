@@ -59,11 +59,7 @@ internal sealed partial class ProtonDriveTransport
             return;
         }
         var names = batch.Select(r => r.Path.Split('/')[^1]).ToArray();
-        // Restrict the native batch to safe local basenames. Existing single-file API
-        // retains its behavior; unusual names must not escape the staging directory.
-        if (names.Any(n => n.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0 ||
-            n.EndsWith('.') || n.EndsWith(' ') || n.Contains('\\') || n.Contains('/')))
-            throw new CloudSafetyException("Proton filename cannot be staged safely");
+        foreach (var name in names) ValidateLocalName(name);
         var folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cloudtransport-proton-batch-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         var meters = batch.Select(_ => new TransferMeter(Provider, CloudTransferDirection.Download, _progress, live: false)).ToArray();

@@ -28,8 +28,12 @@ public sealed record CloudConnectionOptions
     /// <summary>Credential-store target for refresh token. Separate per application/account.</summary>
     public string? GoogleRefreshTokenTarget { get; init; }
     public string? GoogleExpectedAccount { get; init; }
-    /// <summary>Absolute path to official Proton CLI executable (never included in the package).</summary>
+    /// <summary>Absolute path to an approved external official CLI; null selects the managed installation.</summary>
     public string? ProtonCliExecutable { get; init; }
+    /// <summary>Absolute, caller-owned directory for CLI data/cache/logs. Null selects the OS-user managed directory.</summary>
+    public string? ProtonDataDirectory { get; init; }
+    /// <summary>Explicit acknowledgement that the official CLI uses one shared OS-user keychain session.</summary>
+    public bool ProtonAllowSharedSession { get; init; }
     /// <summary>Existing folder name cache lifespan, 0..60 seconds; object metadata is never cached.</summary>
     public int GoogleFolderCacheSeconds { get; init; } = 10;
 }
