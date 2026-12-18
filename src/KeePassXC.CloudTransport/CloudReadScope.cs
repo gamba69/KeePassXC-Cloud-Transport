@@ -13,18 +13,46 @@ public sealed record CloudMetricsSnapshot(long LogicalOperations, long HttpReque
 public sealed class CloudTransportMetrics
 {
     private long _logical, _http, _cli, _hits, _misses, _download, _upload, _httpTicks, _cliTicks;
+    private CloudOperationTrace? _activeTrace;
+    // The managed connection owns this slot only while holding its operation gate.
+    internal CloudOperationTrace? ActiveTrace
+    {
+        get => Volatile.Read(ref _activeTrace);
+        set => Volatile.Write(ref _activeTrace, value);
+    }
     internal void Logical(long count = 1) => Interlocked.Add(ref _logical, count);
     internal void Hit() => Interlocked.Increment(ref _hits);
     internal void Miss() => Interlocked.Increment(ref _misses);
-    internal long BeginHttp() { Interlocked.Increment(ref _http); return Stopwatch.GetTimestamp(); }
-    internal long BeginCli() { Interlocked.Increment(ref _cli); return Stopwatch.GetTimestamp(); }
-    internal void EndHttp(long started) => Interlocked.Add(ref _httpTicks, Stopwatch.GetElapsedTime(started).Ticks);
-    internal void EndCli(long started) => Interlocked.Add(ref _cliTicks, Stopwatch.GetElapsedTime(started).Ticks);
+    internal long BeginHttp()
+    {
+        Interlocked.Increment(ref _http);
+        ActiveTrace?.Activity(CloudOperationStage.HttpExchange);
+        return Stopwatch.GetTimestamp();
+    }
+    internal long BeginCli()
+    {
+        Interlocked.Increment(ref _cli);
+        ActiveTrace?.Activity(CloudOperationStage.CliInvocation);
+        return Stopwatch.GetTimestamp();
+    }
+    internal void EndHttp(long started)
+    {
+        Interlocked.Add(ref _httpTicks, Stopwatch.GetElapsedTime(started).Ticks);
+        ActiveTrace?.Activity(CloudOperationStage.HttpExchange, activityEnded: true);
+    }
+    internal void EndCli(long started)
+    {
+        Interlocked.Add(ref _cliTicks, Stopwatch.GetElapsedTime(started).Ticks);
+        ActiveTrace?.Activity(CloudOperationStage.CliInvocation, activityEnded: true);
+    }
     internal void Transfer(CloudTransferProgress p)
     {
-        if (p.Phase != CloudTransferPhase.Completed) return;
-        if (p.Direction == CloudTransferDirection.Download) Interlocked.Add(ref _download, p.TransferredBytes);
-        else Interlocked.Add(ref _upload, p.TransferredBytes);
+        if (p.Phase == CloudTransferPhase.Completed)
+        {
+            if (p.Direction == CloudTransferDirection.Download) Interlocked.Add(ref _download, p.TransferredBytes);
+            else Interlocked.Add(ref _upload, p.TransferredBytes);
+        }
+        ActiveTrace?.Activity(CloudOperationStage.Transfer, p);
     }
     public CloudMetricsSnapshot Snapshot() => new(Interlocked.Read(ref _logical), Interlocked.Read(ref _http),
         Interlocked.Read(ref _cli), Interlocked.Read(ref _hits), Interlocked.Read(ref _misses),

@@ -76,7 +76,9 @@ var report = await transport.DiagnoseAsync(extended: true);
 Console.WriteLine(transport.Metrics);
 ```
 
-Only strong server ETags from S3/R2/WebDAV qualify for content reuse (`transport.IsStrongRevision`). A failed listing is never cached as absence. Writes are never automatically replayed. See [Connection API 2.0](docs/CONNECTION_API.md) for diagnostics, status, cancellation and safety. Explicit write diagnostics and live-provider acceptance are documented in [Testing](docs/TESTING.md). Do not publish before the final audit and real-provider qualification.
+Only strong server ETags from S3/R2/WebDAV qualify for content reuse (`transport.IsStrongRevision`). A failed listing is never cached as absence. Writes are never automatically replayed. See [Connection API 2.x](docs/CONNECTION_API.md) for diagnostics, status, cancellation and safety. Explicit write diagnostics and live-provider acceptance are documented in [Testing](docs/TESTING.md). Do not publish before the final audit and real-provider qualification.
+
+Version 2.1 adds `CloudTransportServices.OperationUpdates` for live, correlated activity and per-operation statistics. `DiagnoseDetailedAsync` returns a partial read-only report on cancellation. Existing `DiagnoseAsync` and legacy events retain their cancellation/event contracts. See [Operation updates](docs/OPERATION_UPDATES.md).
 
 ## Byte-transfer progress
 
@@ -128,7 +130,7 @@ build.bat
 build.bat -NoPause
 ```
 
-The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.2.0.5.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. All mandatory isolated tests and NativeAOT checks run on every build; `-NoPause` changes only console behavior. See [Audit and qualification](docs/AUDIT_2.0.3.md).
+The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.2.1.0.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. All mandatory isolated tests and NativeAOT checks run on every build; `-NoPause` changes only console behavior. See [Audit and qualification](docs/AUDIT_2.0.3.md).
 
 The source package requires **no third-party NuGet dependencies**. GitHub Actions runs the same build on `windows-latest`, and saves an unpublished package for each successful CI run. Neither pushes nor Git tags publish a release automatically. See [Releasing](docs/RELEASING.md) for the separate manual GitHub Release and NuGet.org Trusted Publishing workflows (no stored NuGet API key).
 

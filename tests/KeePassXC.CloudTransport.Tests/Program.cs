@@ -26,6 +26,7 @@ await Run("Google / custom OAuth callback pages", GoogleOAuthCallbackPageTests.R
 await Run("transfers / byte progress, conditional writes, errors", TransferProgressTests.RunAsync);
 await Run("read scopes / native batches, refresh, metrics, all providers", ReadScopeTests.RunAsync);
 await Run("managed connection / diagnostics, retry, cancellation, staging and isolation", ConnectionTests.RunAsync);
+await Run("operation updates / partial diagnostics, metrics and resource isolation", OperationUpdateTests.RunAsync);
 await Run("Proton runtime / environment, lock, diagnostics, digest and write probe", ProtonRuntimeTests.RunAsync);
 await Run("audit / malformed inventories, full downloads, revisions and isolation", AuditTests.RunAsync);
 var temp = Path.Combine(Path.GetTempPath(), "cloudtransport-test-" + Guid.NewGuid().ToString("N"));

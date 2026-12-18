@@ -8,7 +8,7 @@ public enum CloudAuthenticationState { Unknown, NotConfigured, Authenticated, Au
 public enum CloudAvailability { Unknown, Available, Unavailable }
 public enum CloudRecoveryAction { None, Retry, CheckNetwork, CheckConfiguration, Authenticate, CheckPermissions, Wait, FreeStorage, ResolveConflict, VerifyWriteOutcome, InspectDiagnostics, UpdateDependency }
 public enum CloudOperationPhase { Queued, Running, Retrying, Completed, Failed, Cancelled }
-public enum CloudDiagnosticState { Passed, Failed, NotRun }
+public enum CloudDiagnosticState { Passed, Failed, NotRun, Running, Cancelled }
 
 /// <summary>Bounded policy for a logical operation, including queue wait and all retries.</summary>
 public sealed record CloudExecutionPolicy
@@ -39,7 +39,13 @@ public sealed record CloudOperationEvent(Guid ConnectionId, Guid OperationId, Cl
     CloudOperation Operation, CloudOperationPhase Phase, int Attempt, TimeSpan Elapsed, CloudIssue? Issue = null);
 public sealed record CloudDiagnosticStep(string Code, CloudDiagnosticState State, CloudIssue? Issue = null);
 public sealed record CloudDiagnosticReport(Guid ConnectionId, CloudProvider Provider, CloudConnectionStatus Status,
-    IReadOnlyList<CloudDiagnosticStep> Steps, CloudMetricsSnapshot TransportMetrics);
+    IReadOnlyList<CloudDiagnosticStep> Steps, CloudMetricsSnapshot TransportMetrics)
+{
+    public Guid OperationId { get; init; }
+    public bool WasCancelled { get; init; }
+    public CloudOperationStage? FinalStage { get; init; }
+    public CloudOperationStatistics? OperationStatistics { get; init; }
+}
 public sealed record CloudWriteDiagnosticReport(Guid ConnectionId, CloudProvider Provider, string ProbePath,
     IReadOnlyList<CloudDiagnosticStep> Steps, bool CleanupConfirmed, bool CleanupMayBeRequired, CloudIssue? Issue, bool PayloadVerified = false);
 public sealed record CloudExecutionSnapshot(long Operations, long Attempts, long Retries, long Failures,

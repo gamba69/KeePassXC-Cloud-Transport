@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.0] - 2026-12-18
+
+- Add correlated operation updates with queue/session waits, provider activity, diagnostic steps, transfers, retry delays and terminal per-operation metrics.
+- Add cancellable read-only diagnostics that retain completed steps, mark interrupted steps and report independent operation counters. Preserve the original diagnostic cancellation contract.
+- Distinguish resource-wait deadlines from provider deadlines; preserve independent connection concurrency and the shared Proton session lock.
+- Add isolated regression coverage for live diagnostic steps, cancellation, resource deadlines, metrics and connection isolation. No additional cloud requests, dependencies or release shortcuts.
+
 ## [2.0.5] - 2026-12-17
 
 - Make single-file deletion idempotent when a provider's pre-delete observation confirms absence. Preserve type, ambiguity, authorization and uncertain mutation checks; never blindly replay a failed delete.

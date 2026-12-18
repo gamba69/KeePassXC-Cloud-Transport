@@ -82,6 +82,8 @@ public sealed record CloudTransportServices
     public CloudTransportMetrics? Metrics { get; init; }
     /// <summary>Structured, redacted events for the managed connection. Do not block or re-enter the connection.</summary>
     public Action<CloudOperationEvent>? OperationEvents { get; init; }
+    /// <summary>Detailed, correlated updates. Callbacks are synchronous; do not block or re-enter the connection.</summary>
+    public Action<CloudOperationUpdate>? OperationUpdates { get; init; }
     // Managed connections activate this cache only inside a bounded read observation.
     internal CloudReadCache? ReadCache { get; init; }
     /// <summary>For deterministic tests; production should leave null.</summary>

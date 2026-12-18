@@ -1,4 +1,6 @@
-# Connection API 2.0
+# Connection API 2.x
+
+For live operation updates, operation-level metrics and partial read-only diagnostic reports in 2.1, see [Operation updates](OPERATION_UPDATES.md).
 
 The only provider-neutral entry point for application I/O is `CloudTransportFactory.Create`.
 It returns an asynchronously disposable `CloudConnection`. Provider classes, low-level
@@ -50,9 +52,10 @@ For Proton the default runner owns browser login; see [Proton runtime](PROTON_RU
   write reports `WRITE_OUTCOME_UNKNOWN` with the underlying code. A cancellation after mutation
   dispatch can be ambiguous as well. Inspect the remote state before another mutation.
 - User cancellation before mutation dispatch is `OperationCanceledException`; deadline
-  expiration is a normalized `OPERATION_TIMEOUT`. Cancellation is cooperative, so a custom
-  CLI runner or host callback must honor the documented contract. A confirmed completion is
-  not changed to a failure just because cancellation races with acknowledgement.
+  expiration is `OPERATION_TIMEOUT`, or `RESOURCE_WAIT_TIMEOUT` while waiting for the connection
+  queue or shared Proton session. Cancellation is cooperative, so a custom CLI runner or host
+  callback must honor the documented contract. A confirmed completion is not changed to a
+  failure just because cancellation races with acknowledgement.
 - `DisposeAsync` waits for the active operation; queued operations do not begin after closing.
 - `DownloadAsync` and `DownloadManyAsync` stage beside each destination and publish by
   no-overwrite rename only after verification by the adapter. A failed batch attempts rollback

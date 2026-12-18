@@ -76,12 +76,16 @@ public sealed class CloudConnection : IAsyncDisposable
         catch (Exception) { }
     }
 
+    private CloudOperationTrace NewTrace(CloudOperation operation, string[]? codes = null)
+        => new(ConnectionId, Provider, operation, _metrics, _services.OperationUpdates, codes);
+
     private async Task<T> ExecuteAsync<T>(CloudOperation operation, bool retryRead, bool mutation,
-        Func<ICloudTransport, CancellationToken, Task<T>> work, CancellationToken ct)
+        Func<ICloudTransport, CancellationToken, Task<T>> work, CancellationToken ct, CloudOperationTrace? trace = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
-        var id = Guid.NewGuid();
-        var start = Stopwatch.GetTimestamp();
+        trace ??= NewTrace(operation);
+        var id = trace.Id;
+        var start = trace.Start;
         Interlocked.Increment(ref _operations);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(operation == CloudOperation.Login ? _policy.AuthenticationTimeout : _policy.OperationTimeout ?? _options.Timeout);
@@ -91,29 +95,43 @@ public sealed class CloudConnection : IAsyncDisposable
         FileStream? protonSession = null;
         var attempt = 0;
         long? executionStart = null;
+        trace.Phase(CloudOperationPhase.Queued, attempt);
         Report(id, operation, CloudOperationPhase.Queued, attempt, start);
         try
         {
             await _gate.WaitAsync(token).ConfigureAwait(false);
             acquired = true;
+            trace.Acquired();
+            _metrics.ActiveTrace = trace;
             Interlocked.Add(ref _queueTicks, Stopwatch.GetElapsedTime(start).Ticks);
             executionStart = Stopwatch.GetTimestamp();
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
             if (Provider == CloudProvider.ProtonDrive && _services.Cli is null)
             {
                 if (!_options.ProtonAllowSharedSession)
+                {
+                    trace.Activity(CloudOperationStage.Configuration);
+                    trace.Step("CONFIGURATION", CloudDiagnosticState.Running);
                     throw new CloudOperationException(CloudIssues.SharedProtonSession());
+                }
+                trace.BeginSessionWait();
                 protonSession = await ProtonCliRuntime.AcquireSessionAsync(token).ConfigureAwait(false);
+                trace.EndSessionWait();
             }
             while (true)
             {
                 token.ThrowIfCancellationRequested();
                 attempt++;
                 Interlocked.Increment(ref _attempts);
+                trace.Phase(CloudOperationPhase.Running, attempt);
                 Report(id, operation, CloudOperationPhase.Running, attempt, start);
                 try
                 {
+                    trace.Activity(CloudOperationStage.Configuration);
+                    trace.Step("CONFIGURATION", CloudDiagnosticState.Running);
                     var transport = GetProvider();
+                    trace.Step("CONFIGURATION", CloudDiagnosticState.Passed);
+                    trace.Activity(operation == CloudOperation.Login ? CloudOperationStage.Authentication : CloudOperationStage.ProviderWork);
                     token.ThrowIfCancellationRequested();
                     dispatched = true;
                     var before = _metrics.Snapshot();
@@ -124,6 +142,7 @@ public sealed class CloudConnection : IAsyncDisposable
                     var after = _metrics.Snapshot();
                     if (after.HttpRequests > before.HttpRequests || after.CliInvocations > before.CliInvocations)
                         Observe(Available());
+                    trace.Finish(CloudOperationPhase.Completed, attempt);
                     Report(id, operation, CloudOperationPhase.Completed, attempt, start);
                     return result;
                 }
@@ -138,6 +157,7 @@ public sealed class CloudConnection : IAsyncDisposable
                             throw new CloudOperationException(issue);
                         if (issue.RetryAfter is { } delay && delay > backoff) backoff = delay;
                         Interlocked.Increment(ref _retries);
+                        trace.Phase(CloudOperationPhase.Retrying, attempt, issue, backoff);
                         Report(id, operation, CloudOperationPhase.Retrying, attempt, start, issue);
                         await Task.Delay(backoff, token).ConfigureAwait(false);
                         continue;
@@ -146,16 +166,28 @@ public sealed class CloudConnection : IAsyncDisposable
                 }
             }
         }
-        catch (ObjectDisposedException) when (!dispatched && Volatile.Read(ref _closed) != 0) { throw; }
+        catch (ObjectDisposedException) when (!dispatched && Volatile.Read(ref _closed) != 0)
+        {
+            trace.Finish(CloudOperationPhase.Failed, attempt, new("CONNECTION_CLOSED", CloudFailureKind.Configuration,
+                CloudRecoveryAction.None, "The connection was closed before the operation started."));
+            throw;
+        }
         catch (Exception e)
         {
             var cancelled = ct.IsCancellationRequested && (e is OperationCanceledException || deadline.IsCancellationRequested);
-            var issue = cancelled ? CloudIssues.Cancelled() : deadline.IsCancellationRequested ? CloudIssues.Timeout() : CloudIssues.For(e);
+            var waitingForResource = trace.Stage is CloudOperationStage.ConnectionQueue or CloudOperationStage.ProtonSession;
+            var issue = cancelled ? CloudIssues.Cancelled() : deadline.IsCancellationRequested
+                ? waitingForResource
+                    ? new CloudIssue("RESOURCE_WAIT_TIMEOUT", CloudFailureKind.Transient, CloudRecoveryAction.Wait,
+                        "The operation deadline expired while waiting for a shared resource.", Retryable: true)
+                    : CloudIssues.Timeout()
+                : CloudIssues.For(e);
             if (mutation && dispatched && (cancelled || issue.Kind is CloudFailureKind.Transient or CloudFailureKind.Unknown or CloudFailureKind.Safety ||
                 operation == CloudOperation.EnsureDirectory || (operation == CloudOperation.Upload && !Capabilities.AtomicServerCompareAndSwap)))
                 issue = CloudIssues.AfterMutation(issue);
             if (cancelled) Interlocked.Increment(ref _cancellations); else Interlocked.Increment(ref _failures);
-            if (acquired && (!cancelled || issue.WriteOutcomeUnknown || operation == CloudOperation.Login)) Observe(Failed(issue));
+            if (acquired && !waitingForResource && (!cancelled || issue.WriteOutcomeUnknown || operation == CloudOperation.Login)) Observe(Failed(issue));
+            trace.Finish(cancelled ? CloudOperationPhase.Cancelled : CloudOperationPhase.Failed, attempt, issue);
             Report(id, operation, cancelled ? CloudOperationPhase.Cancelled : CloudOperationPhase.Failed, attempt, start, issue);
             if (cancelled && !issue.WriteOutcomeUnknown) throw new OperationCanceledException(ct);
             throw new CloudOperationException(issue);
@@ -164,7 +196,11 @@ public sealed class CloudConnection : IAsyncDisposable
         {
             protonSession?.Dispose();
             if (executionStart is long tick) Interlocked.Add(ref _executionTicks, Stopwatch.GetElapsedTime(tick).Ticks);
-            if (acquired) _gate.Release();
+            if (acquired)
+            {
+                _metrics.ActiveTrace = null;
+                _gate.Release();
+            }
             else Interlocked.Add(ref _queueTicks, Stopwatch.GetElapsedTime(start).Ticks);
         }
     }
@@ -199,39 +235,54 @@ public sealed class CloudConnection : IAsyncDisposable
         catch (CloudOperationException e) { return Failed(e.Issue); }
     }
 
-    /// <summary>Read-only diagnostic. Extended mode verifies the selected remote prefix, not just the account probe.</summary>
-    public async Task<CloudDiagnosticReport> DiagnoseAsync(bool extended = false, CancellationToken ct = default)
+    /// <summary>Read-only diagnostic. Extended mode verifies the selected remote prefix, not just the account probe.
+    /// Retains the original cancellation contract (throws OperationCanceledException).</summary>
+    public Task<CloudDiagnosticReport> DiagnoseAsync(bool extended = false, CancellationToken ct = default)
+        => DiagnoseCoreAsync(extended, returnOnCancellation: false, ct);
+
+    /// <summary>Read-only diagnostic that returns completed and interrupted steps on user cancellation.
+    /// Live updates are delivered through CloudTransportServices.OperationUpdates.</summary>
+    public Task<CloudDiagnosticReport> DiagnoseDetailedAsync(bool extended = false, CancellationToken ct = default)
+        => DiagnoseCoreAsync(extended, returnOnCancellation: true, ct);
+
+    private async Task<CloudDiagnosticReport> DiagnoseCoreAsync(bool extended, bool returnOnCancellation, CancellationToken ct)
     {
-        var steps = new List<CloudDiagnosticStep>();
+        var trace = NewTrace(CloudOperation.Check, ["CONFIGURATION", "CONNECTION_AND_AUTHENTICATION", "REMOTE_ROOT_LIST"]);
         CloudConnectionStatus status;
+        var cancelled = false;
         try
         {
             status = await ExecuteAsync(CloudOperation.Check, false, false, async (p, token) =>
             {
-                steps.Add(new("CONFIGURATION", CloudDiagnosticState.Passed));
+                trace.Activity(CloudOperationStage.ConnectionProbe);
+                trace.Step("CONNECTION_AND_AUTHENTICATION", CloudDiagnosticState.Running);
                 _metrics.Logical();
                 if (!await p.CheckConnectionAsync(token).ConfigureAwait(false)) throw new CloudOperationException(CloudIssues.Auth());
-                steps.Add(new("CONNECTION_AND_AUTHENTICATION", CloudDiagnosticState.Passed));
+                trace.Step("CONNECTION_AND_AUTHENTICATION", CloudDiagnosticState.Passed);
                 if (extended)
                 {
+                    trace.Activity(CloudOperationStage.RemoteRoot);
+                    trace.Step("REMOTE_ROOT_LIST", CloudDiagnosticState.Running);
+                    token.ThrowIfCancellationRequested();
                     using var scope = new CloudReadScope(p, _readCache, _metrics);
                     if (p is ICloudRootProbe root && !await root.RootExistsAsync(token).ConfigureAwait(false))
                         throw new CloudOperationException(CloudIssues.RootMissing());
                     _ = await scope.ListAsync("", token).ConfigureAwait(false);
-                    steps.Add(new("REMOTE_ROOT_LIST", CloudDiagnosticState.Passed));
+                    trace.Step("REMOTE_ROOT_LIST", CloudDiagnosticState.Passed);
                 }
-                else steps.Add(new("REMOTE_ROOT_LIST", CloudDiagnosticState.NotRun));
                 return Available();
-            }, ct).ConfigureAwait(false);
+            }, ct, trace).ConfigureAwait(false);
         }
-        catch (CloudOperationException e)
+        catch (CloudOperationException e) { status = Failed(e.Issue); }
+        catch (OperationCanceledException) when (returnOnCancellation && ct.IsCancellationRequested)
         {
-            status = Failed(e.Issue);
-            string[] codes = ["CONFIGURATION", "CONNECTION_AND_AUTHENTICATION", "REMOTE_ROOT_LIST"];
-            if (steps.Count < codes.Length) steps.Add(new(codes[steps.Count], CloudDiagnosticState.Failed, e.Issue));
-            while (steps.Count < codes.Length) steps.Add(new(codes[steps.Count], CloudDiagnosticState.NotRun));
+            cancelled = true;
+            status = Failed(CloudIssues.Cancelled());
         }
-        return new(ConnectionId, Provider, status, steps.AsReadOnly(), Metrics);
+        return new(ConnectionId, Provider, status, trace.Steps, Metrics)
+        {
+            OperationId = trace.Id, WasCancelled = cancelled, FinalStage = trace.Stage, OperationStatistics = trace.Statistics
+        };
     }
 
     /// <summary>Explicit, destructive-to-the-probe-only diagnostic. Use a dedicated test prefix.
