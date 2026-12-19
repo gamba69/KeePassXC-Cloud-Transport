@@ -63,8 +63,10 @@ public static class ProtonCliRuntime
 
     internal static ProtonCliVersionInfo ParseVersion(string output)
     {
-        // Do not expose arbitrary output or mistake the SDK version for the CLI version.
-        var m = Regex.Match(output, @"(?im)^(?:CLI(?: version)?\s*[:=]\s*(?:cli-drive@)?|cli-drive@)v?(?<v>[0-9]+\.[0-9]+\.[0-9]+)(?:[+\-][^\r\n ]+)?\s*$", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(200));
+        // Accept the official 0.9.x banner ("Proton Drive CLI cli-drive@...")
+        // and legacy CLI version labels. Never match the adjacent SDK banner
+        // or a version mentioned in an unrelated status/log line.
+        var m = Regex.Match(output, @"(?im)^[ \t]*(?:Proton[ \t]+Drive[ \t]+CLI[ \t]+cli-drive@|CLI(?:[ \t]+version)?[ \t]*[:=][ \t]*(?:cli-drive@)?|cli-drive@)v?(?<v>[0-9]+\.[0-9]+\.[0-9]+)(?:[+\-][^\r\n \t]+)?[ \t]*\r?$", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(200));
         if (!m.Success || !Version.TryParse(m.Groups["v"].Value, out var version))
             throw new CloudTransportException("CLI_INCOMPATIBLE", CloudFailureKind.Configuration, "CLI version output was not recognized");
         var latest = output.Contains("You are running the latest version.", StringComparison.OrdinalIgnoreCase);

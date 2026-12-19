@@ -130,7 +130,7 @@ build.bat
 build.bat -NoPause
 ```
 
-The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.2.1.0.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. All mandatory isolated tests and NativeAOT checks run on every build; `-NoPause` changes only console behavior. See [Audit and qualification](docs/AUDIT_2.0.3.md).
+The default build performs mandatory source validation, .NET restore, compilation, named tests, Windows NativeAOT smoke and `dotnet pack`. Output: `dist/KeePassXC.CloudTransport.2.1.1.nupkg` and a matching SHA-256 sidecar. This is not automatically uploaded to nuget.org. All mandatory isolated tests and NativeAOT checks run on every build; `-NoPause` changes only console behavior. See [Audit and qualification](docs/AUDIT_2.0.3.md).
 
 The source package requires **no third-party NuGet dependencies**. GitHub Actions runs the same build on `windows-latest`, and saves an unpublished package for each successful CI run. Neither pushes nor Git tags publish a release automatically. See [Releasing](docs/RELEASING.md) for the separate manual GitHub Release and NuGet.org Trusted Publishing workflows (no stored NuGet API key).
 

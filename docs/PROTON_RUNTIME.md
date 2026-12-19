@@ -1,4 +1,4 @@
-# Proton CLI runtime (2.0.3)
+# Proton CLI runtime
 
 The library uses the official CLI, not a private Proton API. The supported managed
 release family is 0.9.x; other versions require explicit qualification. Install and
@@ -10,7 +10,9 @@ https://developer.proton.me/drive-cli/guides/get-started .
 
 `ProtonCliRuntime.ManagedExecutable` is the per-OS-user managed path. `IsInstalled`
 checks only file existence. `InspectAsync()` runs the installed CLI's official `version`
-command, returning a sanitized version, compatibility flag and update state. The CLI's
+command, returning a sanitized version, compatibility flag and update state. The official
+`Proton Drive CLI cli-drive@0.9.0+75612299` banner and legacy CLI version labels
+are recognized; the SDK version is never used as the CLI version. The CLI's
 update check can be unavailable offline; `Unknown` is not a claim of current version.
 
 `InstallAsync(version, expectedSha512, ct)` downloads only the exact approved official

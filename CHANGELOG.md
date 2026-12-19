@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.1.1] - 2026-12-19
+
+- Recognize the official Proton Drive CLI version banner with its cli-drive@ prefix and build metadata, independently of the SDK version.
+- Retain legacy version formats, compatibility checks and update-state handling. Add regression fixtures for the observed Windows CLI output (CRLF and LF), unsupported versions and malformed or SDK-only output.
+
 ## [2.1.0] - 2026-12-18
 
 - Add correlated operation updates with queue/session waits, provider activity, diagnostic steps, transfers, retry delays and terminal per-operation metrics.

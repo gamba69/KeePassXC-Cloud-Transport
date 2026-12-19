@@ -44,6 +44,36 @@ internal static class ProtonRuntimeTests
             Check(CloudIssues.For(ProtonCliDiagnostics.Classify("not logged in", "")).Code == "AUTH_REQUIRED", "definitive login requirement");
             var version = ProtonCliRuntime.ParseVersion("CLI version: cli-drive@0.9.0+abcd\nSDK version: js@0.21.0\nYou are running the latest version.\n");
             Check(version.Version == "0.9.0" && version.Compatible && version.UpdateState == ProtonCliUpdateState.Current, "version parsing");
+            const string realBanner = "Proton Drive CLI cli-drive@0.9.0+75612299\r\n" +
+                "Proton Drive SDK js@0.22.2+75612299\r\nYou are running the latest version.\r\n";
+            foreach (var output in new[] { realBanner, realBanner.Replace("\r\n", "\n") })
+            {
+                version = ProtonCliRuntime.ParseVersion(output);
+                Check(version.Version == "0.9.0" && version.Compatible &&
+                    version.UpdateState == ProtonCliUpdateState.Current, "official CLI banner with SDK and build metadata");
+            }
+            version = ProtonCliRuntime.ParseVersion("Proton Drive SDK js@0.22.2+75612299\nProton Drive CLI cli-drive@0.9.1+abc\nA newer version is available.\n");
+            Check(version.Version == "0.9.1" && version.Compatible &&
+                version.UpdateState == ProtonCliUpdateState.UpdateAvailable, "select CLI version regardless of SDK line order");
+            version = ProtonCliRuntime.ParseVersion("Proton Drive CLI cli-drive@0.10.0+abc");
+            Check(version.Version == "0.10.0" && !version.Compatible &&
+                version.UpdateState == ProtonCliUpdateState.Unknown, "recognize unsupported CLI without claiming update state");
+            foreach (var output in new[] { "CLI: 0.9.2", "CLI version = v0.9.2", "cli-drive@0.9.2+abcd" })
+                Check(ProtonCliRuntime.ParseVersion(output).Version == "0.9.2", "retain legacy version format");
+            foreach (var output in new[]
+            {
+                "Proton Drive SDK js@0.22.2+75612299\nYou are running the latest version.",
+                "Warning: expected cli-drive@0.9.0",
+                "Proton Drive CLI js@0.22.2+75612299",
+                "CLI version:\n0.9.0",
+                "Proton Drive CLI cli-drive@0.9.0.1"
+            })
+            {
+                try { _ = ProtonCliRuntime.ParseVersion(output); throw new Exception("Unrecognized CLI version accepted"); }
+                catch (CloudTransportException e) when (e.Code == "CLI_INCOMPATIBLE" &&
+                    e.Message == "CLI version output was not recognized")
+                { Check(true, "reject unrelated or malformed CLI version text"); }
+            }
             var fixture = Path.Combine(folder, "binary");
             var data = new byte[] { 1, 2, 3 };
             await File.WriteAllBytesAsync(fixture, data);
